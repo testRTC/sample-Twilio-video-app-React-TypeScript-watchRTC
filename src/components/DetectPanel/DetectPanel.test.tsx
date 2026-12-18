@@ -1,9 +1,10 @@
 import React from 'react';
 import { act } from 'react-dom/test-utils';
-import { mount } from 'enzyme';
+import { mount, ReactWrapper } from 'enzyme';
 import watchRTC from '@testrtc/watchrtc-sdk';
 
-import DetectPanel, { DetectPanelView } from './DetectPanel';
+import DetectPanel, { DetectAlertPopup, DetectPanelView } from './DetectPanel';
+import Snackbar from '../Snackbar/Snackbar';
 import { addPayload, DetectTimeline } from '../../detect/detectTimeline';
 import { DetectPayload } from '../../detect/detectPayload';
 import demoProfile from '../../detect/cyara.demo@1.json';
@@ -17,56 +18,373 @@ jest.mock('@testrtc/watchrtc-sdk', () => ({
   },
 }));
 
+const T0 = 1000000;
+const at = (seconds: number) => T0 + seconds * 1000;
+
 const event = (overrides: Partial<DetectPayload>): DetectPayload => ({
   schemaVersion: 1,
   signalId: 'voice.loss.inbound',
   state: 'raised',
   severity: 'warning',
+  direction: 'inbound',
   window: 'W1',
   question: 'Q1',
   peerConnectionId: 'pc-a',
   streamId: 'stream-1',
   conditionId: 'c-1',
-  eventTimestamp: 1000,
+  eventTimestamp: at(22),
   ...overrides,
 });
+const sustain = (s: number, o: Partial<DetectPayload> = {}) =>
+  event({ state: 'refresh', severity: 'critical', window: 'W2', question: 'Q2', eventTimestamp: at(s), ...o });
+const graded = (s: number, o: Partial<DetectPayload> = {}) =>
+  event({ state: 'refresh', severity: 'critical', window: 'W3', question: 'Q3', eventTimestamp: at(s), ...o });
 
-describe('the Detect panel (FR8.5)', () => {
-  it('shows peer connection, stream and the raise-to-clear timeline of a condition', () => {
-    const timeline = [
-      event({}),
-      event({ state: 'refresh', window: 'W2', question: 'Q2', eventTimestamp: 17000 }),
-      event({ state: 'cleared', window: 'W2', question: 'Q2', eventTimestamp: 31000 }),
-    ].reduce<DetectTimeline>(addPayload, []);
-    const wrapper = mount(<DetectPanelView timeline={timeline} />);
-    const text = wrapper.text();
-    expect(text).toContain('Peer connection pc-a');
-    expect(text).toContain('Stream stream-1');
-    expect(text).toContain('raise to clear 30 s');
-    expect(wrapper.find('li')).toHaveLength(3);
+const build = (payloads: DetectPayload[]) => payloads.reduce<DetectTimeline>(addPayload, []);
+
+const describeText = (id: string) =>
+  id === 'voice.loss.inbound'
+    ? { title: 'test loss title', description: 'test loss description' }
+    : id === 'voice.rtt.high'
+    ? { title: 'test rtt title', description: 'test rtt description' }
+    : undefined;
+
+/** The section 5.4 sequence: a raise, a re-raise, a sustain, a sustain with a Q3 close, a downgrade, a clear. */
+const SECTION_5_4 = [
+  event({
+    severity: 'warning',
+    eventTimestamp: at(22),
+    reason: 'test_reason_code',
+    contributingFactors: ['test_factor_code'],
+  }),
+  event({ severity: 'critical', eventTimestamp: at(28) }),
+  sustain(32),
+  graded(48, {
+    routingWorthy: true,
+    routingSeverity: 'critical',
+    mainFactor: 'test_main_factor_code',
+    impairedShare: 0.58,
+    impairedShareSpanMs: 48000,
+    severityMetrics: { pooled: 0.042, p90: 0.081 },
+  }),
+  sustain(48),
+  event({ severity: 'warning', window: 'W2', question: 'Q2', eventTimestamp: at(64) }),
+  event({ state: 'cleared', severity: 'warning', window: 'W2', question: 'Q2', eventTimestamp: at(84) }),
+];
+
+const view = (timeline: DetectTimeline, now = at(50)) =>
+  mount(<DetectPanelView timeline={timeline} describe={describeText} now={now} startedAt={T0} />);
+
+const byTestId = (wrapper: ReactWrapper, id: string) => wrapper.find(`[data-testid="${id}"]`).hostNodes();
+const toggle = (header: ReactWrapper) => header.find('button').first();
+const expandedOf = (header: ReactWrapper) => toggle(header).prop('aria-expanded');
+
+/** Opens every collapsed group and event list, so the whole tree is in the text. */
+function openAll(wrapper: ReactWrapper) {
+  for (let pass = 0; pass < 4; pass++) {
+    wrapper
+      .find('button[aria-expanded=false]')
+      .hostNodes()
+      .forEach(b => {
+        if (!b.prop('disabled')) b.simulate('click');
+      });
+    wrapper.update();
+  }
+}
+
+describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
+  it('shows the open count, the direction label and its worst band, the title, the headline and the description', () => {
+    const wrapper = view(build(SECTION_5_4.slice(0, 5)));
+    expect(byTestId(wrapper, 'detect-open-count').text()).toBe('1 open');
+    const direction = byTestId(wrapper, 'detect-direction-header');
+    expect(direction.text()).toContain('Incoming');
+    expect(direction.text()).toContain('critical');
+    expect(byTestId(wrapper, 'detect-signal-header').text()).toContain('test loss title');
+    expect(byTestId(wrapper, 'detect-signal-summary').text()).toBe('critical | open for 28 s');
+    expect(wrapper.text()).toContain('test loss description');
+  });
+
+  // Section 11: "Elapsed time is shown while a condition is open."
+  it('shows the elapsed time while open, and the span after the clear', () => {
+    expect(byTestId(view(build([event({})]), at(50)), 'detect-signal-summary').text()).toBe('warning | open for 28 s');
+    expect(byTestId(view(build(SECTION_5_4), at(200)), 'detect-signal-summary').text()).toBe('cleared | lasted 62 s');
+  });
+
+  // Section 5.0, after the clear: the direction group stays open and reads "clear"; the signal group collapses to its
+  // title and its "cleared | lasted" line; the condition stays for the session (decision 9.4).
+  it('after the clear, keeps the direction group open and collapses the signal group to its summary', () => {
+    const wrapper = view(build(SECTION_5_4), at(200));
+    const direction = byTestId(wrapper, 'detect-direction-header');
+    expect(expandedOf(direction)).toBe(true);
+    expect(direction.text()).toContain('clear');
+    expect(expandedOf(byTestId(wrapper, 'detect-signal-header'))).toBe(false);
+    expect(byTestId(wrapper, 'detect-open-count').text()).toBe('none open');
+    expect(byTestId(wrapper, 'detect-condition')).toHaveLength(0);
+  });
+
+  // Section 11: "A group label is Incoming, Outgoing, Network path, This device or This session, and nothing longer."
+  it('labels each direction group with the direction word alone', () => {
+    const directions: Array<DetectPayload['direction']> = ['inbound', 'outbound', 'path', 'device', 'session'];
+    const wrapper = view(build(directions.map((direction, i) => event({ direction, conditionId: `c-${i}` }))));
+    const labels = byTestId(wrapper, 'detect-direction-header').map(h =>
+      h
+        .find('strong')
+        .first()
+        .text()
+    );
+    expect(labels).toEqual(['Incoming', 'Outgoing', 'Network path', 'This device', 'This session']);
+  });
+
+  // Acceptance: "The number of user-facing rows equals the number of open conditions, not the number of window closes."
+  // Section 11: "A refresh does not add a row; it changes the values of an existing one."
+  it('shows one condition per open condition, however many refreshes arrive', () => {
+    const refreshes = [16, 32, 48, 64, 80, 96].map(s => sustain(s));
+    const wrapper = view(build([event({ severity: 'critical' }), ...refreshes, graded(48), graded(96)]), at(100));
+    expect(byTestId(wrapper, 'detect-condition')).toHaveLength(1);
+    expect(byTestId(wrapper, 'detect-measurement')).toHaveLength(1);
+
+    const two = view(
+      build([event({}), event({ conditionId: 'c-2', streamId: 'stream-2', severity: 'critical' }), sustain(32)])
+    );
+    expect(byTestId(two, 'detect-condition')).toHaveLength(2);
+    expect(byTestId(two, 'detect-headline')).toHaveLength(2);
+    expect(byTestId(two, 'detect-open-count').text()).toBe('2 open');
+  });
+
+  // Section 11: "A condition with no Q3 payload yet shows the single line measuring in place of the measurement block,
+  // and that line goes when the first Q3 payload arrives."
+  it('shows "measuring" until the first Q3 payload, then the measured values in its place', () => {
+    const before = build(SECTION_5_4.slice(0, 3));
+    const wrapper = view(before);
+    expect(byTestId(wrapper, 'detect-measurement').text()).toBe('measuring');
+    wrapper.setProps({ timeline: build(SECTION_5_4.slice(0, 5)) });
+    wrapper.update();
+    const block = byTestId(wrapper, 'detect-measurement').text();
+    expect(block).not.toContain('measuring');
+    expect(block).toContain('Impaired 58% of the last 48 s');
+    // Review of 2026-12-18: no level line; routingWorthy reads "need escalation", in red.
+    expect(block).not.toMatch(/Level|pooled|0\.042|0\.081/);
+    expect(block).not.toContain('routing-worthy');
+    const escalation = byTestId(wrapper, 'detect-escalation');
+    expect(escalation.text()).toBe('need escalation');
+    expect(escalation.prop('className')).toMatch(/escalation/);
+  });
+
+  it('shows no "need escalation" before the first Q3 payload, or when the Q3 verdict is no', () => {
+    expect(byTestId(view(build(SECTION_5_4.slice(0, 3))), 'detect-escalation')).toHaveLength(0);
+    const notWorthy = view(build([event({}), graded(48, { routingWorthy: false, routingSeverity: 'warning' })]));
+    openAll(notWorthy);
+    expect(byTestId(notWorthy, 'detect-escalation')).toHaveLength(0);
+    expect(byTestId(notWorthy, 'detect-routing-chip').prop('className')).toMatch(/routingChip/);
+  });
+
+  // Section 11: "A condition that opens and clears with no Q3 payload shows measuring for its whole life and never a
+  // number."
+  it('keeps "measuring" for a condition that opens and clears with no Q3 payload', () => {
+    const wrapper = view(build([event({}), event({ state: 'cleared', eventTimestamp: at(40) })]), at(60));
+    openAll(wrapper);
+    expect(byTestId(wrapper, 'detect-measurement').text()).toBe('measuring');
+  });
+
+  // Section 11: "A payload with no direction, no impairedShare and no severityMetrics still renders, with those parts
+  // left out and never shown as zero."
+  it('renders a payload with no direction and no measured values, leaving those parts out', () => {
+    const wrapper = view(
+      build([event({ direction: undefined }), graded(48, { direction: undefined, episodeCount: 0 })])
+    );
+    expect(byTestId(wrapper, 'detect-direction-header')).toHaveLength(0);
+    expect(byTestId(wrapper, 'detect-signal')).toHaveLength(1);
+    openAll(wrapper);
+    expect(byTestId(wrapper, 'detect-measurement').text()).toBe('');
+    expect(wrapper.text()).not.toMatch(/\b0%|\b0 episodes|Level/);
+  });
+
+  describe('the event list (section 5.4)', () => {
+    it('is collapsed by default and labelled with its row count, then shows one row per close', () => {
+      const wrapper = view(build(SECTION_5_4), at(200));
+      openAll(wrapper);
+      const rows = byTestId(wrapper, 'detect-event-row');
+      expect(
+        byTestId(wrapper, 'detect-events')
+          .find('button')
+          .text()
+      ).toContain('Events (6)');
+      expect(rows.map(r => r.text())).toEqual([
+        '00:22.0[ raised | warning ]',
+        '00:28.0[ re-raised | warning -> critical ]',
+        '00:32.0[ sustain | critical ]',
+        '00:48.0[ sustain | critical ] +[ need escalation -> yes | critical ]',
+        '01:04.0[ re-raised | critical -> warning ]',
+        '01:24.0[ cleared ]',
+      ]);
+    });
+
+    it('starts collapsed', () => {
+      const wrapper = view(build(SECTION_5_4.slice(0, 2)));
+      expect(
+        byTestId(wrapper, 'detect-events')
+          .find('button')
+          .prop('aria-expanded')
+      ).toBe(false);
+      expect(byTestId(wrapper, 'detect-event-row')).toHaveLength(0);
+    });
+
+    // Section 11: "A Q3 close appends [ need routing -> yes|no | <severity> ] ... as a visually distinct chip".
+    it('renders the Q3 segment as a chip styled apart from the condition band', () => {
+      const wrapper = view(build(SECTION_5_4.slice(0, 5)));
+      openAll(wrapper);
+      const chip = byTestId(wrapper, 'detect-routing-chip');
+      const plain = byTestId(wrapper, 'detect-decision');
+      expect(chip).toHaveLength(1);
+      expect(chip.text()).toBe('[ need escalation -> yes | critical ]');
+      expect(chip.prop('className')).toBeTruthy();
+      // Review of 2026-12-18: a yes chip takes the red escalation style.
+      expect(chip.prop('className')).toMatch(/escalationChip/);
+      plain.forEach(d => expect(d.prop('className')).not.toBe(chip.prop('className')));
+    });
+
+    // Section 11: "The event list shows raised, re-raised, sustain and cleared, never refresh, W1, W2, W3, Q1, Q2 or Q3,
+    // outside a tooltip." and "No raw code is rendered outside a tooltip: not reason, not contributingFactors, not
+    // mainFactor." Acceptance: no raw peer connection id, stream id or condition id outside the event list.
+    it('shows no payload word refresh, no window or question code, no raw code and no raw id outside a tooltip', () => {
+      const wrapper = view(build(SECTION_5_4), at(200));
+      openAll(wrapper);
+      const text = wrapper.text();
+      expect(text).not.toMatch(/refresh|\bW[1-4]\b|\bQ[1-4]\b/);
+      expect(text).not.toMatch(/test_reason_code|test_factor_code|test_main_factor_code/);
+      expect(text).not.toMatch(/pc-a|stream-1|c-1\b|voice\.loss\.inbound/);
+      expect(text).toMatch(/raised/);
+      const tooltips = byTestId(wrapper, 'detect-event-row').map(r => String(r.prop('title')));
+      expect(tooltips[0]).toContain('raised W1/Q1');
+      expect(tooltips[0]).toContain('reason test_reason_code');
+      expect(tooltips[0]).toContain('factors test_factor_code');
+      expect(tooltips[0]).toContain('peer connection pc-a stream stream-1 condition c-1');
+      expect(tooltips[3]).toContain('refresh W3/Q3');
+      expect(tooltips[3]).toContain('main factor test_main_factor_code');
+    });
+  });
+
+  describe('collapsible groups (section 5.3)', () => {
+    // Section 11: "A signal group with nothing open is collapsed."
+    it('collapses a signal group with nothing open, and one whose worst open band is informational', () => {
+      const cleared = view(build([event({}), event({ state: 'cleared', eventTimestamp: at(40) })]), at(60));
+      expect(expandedOf(byTestId(cleared, 'detect-signal-header'))).toBe(false);
+      expect(byTestId(cleared, 'detect-direction-header').text()).toContain('clear');
+      const informational = view(build([event({ severity: 'informational' })]));
+      expect(expandedOf(byTestId(informational, 'detect-direction-header'))).toBe(false);
+      openAll(informational);
+      const fresh = view(build([event({ severity: 'informational' })]));
+      toggle(byTestId(fresh, 'detect-direction-header')).simulate('click');
+      fresh.update();
+      expect(expandedOf(byTestId(fresh, 'detect-signal-header'))).toBe(false);
+      const warning = view(build([event({})]));
+      expect(expandedOf(byTestId(warning, 'detect-direction-header'))).toBe(true);
+      expect(expandedOf(byTestId(warning, 'detect-signal-header'))).toBe(true);
+    });
+
+    it('keeps a collapsed group to its header and summary line', () => {
+      const wrapper = view(build([event({ severity: 'informational' })]));
+      openAll(wrapper);
+      const signal = byTestId(wrapper, 'detect-signal-header');
+      toggle(signal).simulate('click');
+      wrapper.update();
+      expect(expandedOf(byTestId(wrapper, 'detect-signal-header'))).toBe(false);
+      expect(byTestId(wrapper, 'detect-signal-summary').text()).toBe('informational | open for 28 s');
+      expect(byTestId(wrapper, 'detect-condition')).toHaveLength(0);
+      expect(wrapper.text()).not.toContain('test loss description');
+    });
+
+    // Section 11: "A raise at warning or critical expands its group, unless the group is pinned closed." Decision 9.3.
+    it('opens a group on a raise at warning or critical, even one the viewer collapsed', () => {
+      const first = build([event({ severity: 'informational' })]);
+      const wrapper = view(first);
+      expect(expandedOf(byTestId(wrapper, 'detect-direction-header'))).toBe(false);
+      wrapper.setProps({ timeline: addPayload(first, event({ severity: 'warning', eventTimestamp: at(30) })) });
+      wrapper.update();
+      expect(expandedOf(byTestId(wrapper, 'detect-direction-header'))).toBe(true);
+
+      toggle(byTestId(wrapper, 'detect-direction-header')).simulate('click');
+      wrapper.update();
+      expect(expandedOf(byTestId(wrapper, 'detect-direction-header'))).toBe(false);
+      const timeline = wrapper.prop('timeline') as DetectTimeline;
+      wrapper.setProps({ timeline: addPayload(timeline, sustain(32, { severity: 'warning' })) });
+      wrapper.update();
+      expect(expandedOf(byTestId(wrapper, 'detect-direction-header'))).toBe(false); // a refresh does not open it
+      wrapper.setProps({
+        timeline: addPayload(
+          wrapper.prop('timeline') as DetectTimeline,
+          event({ severity: 'critical', eventTimestamp: at(40) })
+        ),
+      });
+      wrapper.update();
+      expect(expandedOf(byTestId(wrapper, 'detect-direction-header'))).toBe(true);
+    });
+
+    it('keeps a group pinned closed shut on a raise, and lets it open again once unpinned', () => {
+      const first = build([event({})]);
+      const wrapper = view(first);
+      toggle(byTestId(wrapper, 'detect-direction-header')).simulate('click');
+      wrapper.update();
+      const pin = byTestId(wrapper, 'detect-direction-header')
+        .find('button')
+        .at(1);
+      expect(pin.text()).toBe('pin');
+      pin.simulate('click');
+      wrapper.update();
+      expect(
+        byTestId(wrapper, 'detect-direction-header')
+          .find('button')
+          .at(1)
+          .text()
+      ).toBe('unpin');
+      wrapper.setProps({ timeline: addPayload(first, event({ severity: 'critical', eventTimestamp: at(30) })) });
+      wrapper.update();
+      expect(expandedOf(byTestId(wrapper, 'detect-direction-header'))).toBe(false);
+      // Pinned, the header still shows the worst band, so the viewer can see the escalation.
+      expect(byTestId(wrapper, 'detect-direction-header').text()).toContain('critical');
+
+      // Unpinned, the escalation that arrived while it was pinned opens it.
+      byTestId(wrapper, 'detect-direction-header')
+        .find('button')
+        .at(1)
+        .simulate('click');
+      wrapper.update();
+      expect(expandedOf(byTestId(wrapper, 'detect-direction-header'))).toBe(true);
+    });
+
+    // Section 11: "The group header shows the worst severity and the count of open conditions, and does not change on a
+    // refresh that changes neither."
+    it('does not change the group headers on a refresh that changes neither the band nor the state', () => {
+      const before = build([event({ severity: 'critical' }), event({ conditionId: 'c-2', streamId: 'stream-2' })]);
+      const wrapper = view(before);
+      const headers = () =>
+        [
+          byTestId(wrapper, 'detect-open-count').text(),
+          ...byTestId(wrapper, 'detect-direction-header').map(h => h.text()),
+          ...byTestId(wrapper, 'detect-signal-header').map(h => h.text()),
+          ...byTestId(wrapper, 'detect-signal-summary').map(h => h.text()),
+        ].join('\n');
+      const snapshot = headers();
+      expect(snapshot).toContain('2 open');
+      expect(snapshot).toContain('critical');
+      wrapper.setProps({ timeline: addPayload(addPayload(before, sustain(32)), graded(48, { impairedShare: 0.5 })) });
+      wrapper.update();
+      expect(headers()).toBe(snapshot);
+    });
   });
 
   // 2026-11-25, plan Step 16 part 2 (brief: the panel can use describe() for #1's title and description; R-426).
-  it("titles a condition with the SDK's describe() text, and falls back to the signal id without it", () => {
-    const timeline = [event({})].reduce<DetectTimeline>(addPayload, []);
-    const described = mount(
-      <DetectPanelView
-        timeline={timeline}
-        describe={id =>
-          id === 'voice.loss.inbound' ? { title: 'test title', description: 'test description' } : undefined
-        }
-      />
-    ).text();
-    expect(described).toContain('test title');
-    expect(described).toContain('test description');
+  it("titles a signal with the SDK's describe() text, and falls back to the signal id without it", () => {
+    const timeline = build([event({})]);
+    const described = mount(<DetectPanelView timeline={timeline} describe={describeText} now={at(30)} />).text();
+    expect(described).toContain('test loss title');
+    expect(described).toContain('test loss description');
     expect(described).not.toContain('voice.loss.inbound');
 
-    const plain = mount(<DetectPanelView timeline={timeline} describe={() => undefined} />).text();
+    const plain = mount(<DetectPanelView timeline={timeline} describe={() => undefined} now={at(30)} />).text();
     expect(plain).toContain('voice.loss.inbound');
   });
 
-  // Reworked 2026-11-25, S-120 (APPLIES R-222; plan Step 16 note "swap the simulated source"): the simulated
-  // source, its badge and the sourceKind prop are removed. Was: "labels simulated events and shows no threshold".
   it('shows an empty panel with no threshold and nothing simulated', () => {
     const text = mount(<DetectPanelView timeline={[]} />).text();
     expect(text).toContain('No Detect events yet.');
@@ -77,7 +395,8 @@ describe('the Detect panel (FR8.5)', () => {
   // New 2026-11-25, S-118 point 7 (FR8.4, no threshold value anywhere in the UI): the panel shows no value of the
   // demo profile's engine fields or signal bands. Checked: every fractional value, and every integer of 100 or more
   // as a whole number. Integers below 100 (window counts, multipliers, k) are not checked: they collide with the
-  // panel's clock times and durations.
+  // panel's clock times and durations. RTC-5740: measured values are now shown (decision 9.1, the fork is private);
+  // the measured values below are chosen apart from the profile's values, so a match would be a threshold shown.
   it("shows no value of the demo profile's engine fields or bands", () => {
     const values: number[] = [];
     const collect = (node: unknown) => {
@@ -89,13 +408,9 @@ describe('the Detect panel (FR8.5)', () => {
     const checked = values.filter(v => !Number.isInteger(v) || v >= 100);
     expect(checked.length).toBeGreaterThan(10);
 
-    const timeline = [
-      event({}),
-      event({ state: 'refresh', window: 'W2', question: 'Q2', eventTimestamp: 17000 }),
-      event({ state: 'refresh', severity: 'critical', window: 'W3', question: 'Q3', eventTimestamp: 49000 }),
-      event({ state: 'cleared', window: 'W2', question: 'Q2', eventTimestamp: 61000, clearCause: 'observation_ended' }),
-    ].reduce<DetectTimeline>(addPayload, []);
-    const text = mount(<DetectPanelView timeline={timeline} />).text();
+    const wrapper = view(build(SECTION_5_4), at(200));
+    openAll(wrapper);
+    const text = wrapper.text();
     checked.forEach(value => {
       const pattern = new RegExp(`(^|[^0-9.])${String(value).replace('.', '\\.')}($|[^0-9])`);
       expect(`value ${value} shown`).toMatch(pattern); // the pattern does find the value when it is there
@@ -104,7 +419,7 @@ describe('the Detect panel (FR8.5)', () => {
   });
 
   // New 2026-11-25, S-119 point 7 (APPLIES R-233; FD 11.6.1): a config_error delivered through onDetect is never
-  // shown in the host UI.
+  // shown in the host UI. Section 11: "A config_error payload renders nothing."
   it('shows nothing for a config_error delivered through onDetect', () => {
     const sdk = (watchRTC as unknown) as { subscribe: jest.Mock };
     sdk.subscribe.mockReset();
@@ -124,5 +439,131 @@ describe('the Detect panel (FR8.5)', () => {
     expect(wrapper.text()).toContain('No Detect events yet.');
     expect(wrapper.text()).not.toContain('config_error');
     wrapper.unmount();
+  });
+
+  // Section 11: "Collapsing a group does not change the number of events received." Section 5.1: the elapsed time
+  // ticks.
+  it('receives every event while a group is collapsed, and ticks the elapsed time', () => {
+    jest.useFakeTimers();
+    let clock = at(22);
+    const now = jest.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      const sdk = (watchRTC as unknown) as { subscribe: jest.Mock };
+      sdk.subscribe.mockReset();
+      const wrapper = mount(<DetectPanel />);
+      const deliver = (p: DetectPayload) =>
+        act(() => {
+          sdk.subscribe.mock.calls[0][1](p);
+        });
+      deliver(event({ severity: 'critical' }));
+      wrapper.update();
+      expect(byTestId(wrapper, 'detect-signal-summary').text()).toBe('critical | open for 0 s');
+
+      toggle(byTestId(wrapper, 'detect-direction-header')).simulate('click');
+      wrapper.update();
+      expect(expandedOf(byTestId(wrapper, 'detect-direction-header'))).toBe(false);
+      deliver(sustain(32));
+      deliver(graded(48));
+      act(() => {
+        clock = at(50);
+        jest.advanceTimersByTime(1000);
+      });
+      wrapper.update();
+      openAll(wrapper);
+      expect(
+        byTestId(wrapper, 'detect-events')
+          .find('button')
+          .text()
+      ).toContain('Events (3)');
+      expect(byTestId(wrapper, 'detect-event-row')).toHaveLength(3);
+      expect(byTestId(wrapper, 'detect-signal-summary').text()).toBe('critical | open for 28 s');
+      wrapper.unmount();
+    } finally {
+      now.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+});
+
+// Review of 2026-12-18: a popup (the app's Snackbar) for each new problem at warning or critical.
+describe('the degradation popup', () => {
+  const sdk = (watchRTC as unknown) as { subscribe: jest.Mock; detect: { describe: jest.Mock } };
+  const popupOf = (wrapper: ReactWrapper) => wrapper.find(Snackbar);
+  const start = () => {
+    sdk.subscribe.mockReset();
+    sdk.detect.describe.mockImplementation(describeText);
+    const wrapper = mount(<DetectPanel />);
+    const deliver = (p: DetectPayload) => {
+      act(() => {
+        sdk.subscribe.mock.calls[0][1](p);
+      });
+      wrapper.update();
+    };
+    return { wrapper, deliver };
+  };
+  afterEach(() => sdk.detect.describe.mockReset());
+
+  it('shows nothing before a problem, then the signal title, band and direction for a new warning', () => {
+    const { wrapper, deliver } = start();
+    expect(popupOf(wrapper)).toHaveLength(0);
+    deliver(event({ direction: 'path' }));
+    const popup = popupOf(wrapper);
+    expect(popup.props()).toMatchObject({
+      headline: 'test loss title:',
+      message: 'warning | Network path',
+      variant: 'warning',
+      open: true,
+    });
+    wrapper.unmount();
+  });
+
+  it('turns red with an arrow on an escalation to critical, and ignores a sustain or a Q3 close', () => {
+    const { wrapper, deliver } = start();
+    deliver(event({}));
+    deliver(event({ severity: 'critical', eventTimestamp: at(28) }));
+    expect(popupOf(wrapper).props()).toMatchObject({ message: 'warning -> critical | Incoming', variant: 'error' });
+    deliver(sustain(32));
+    deliver(graded(48, { routingWorthy: true }));
+    expect(popupOf(wrapper).props()).toMatchObject({ message: 'warning -> critical | Incoming', open: true });
+    wrapper.unmount();
+  });
+
+  it('closes on its close button and stays closed until the next new problem', () => {
+    const { wrapper, deliver } = start();
+    deliver(event({}));
+    act(() => {
+      wrapper
+        .find('button[aria-label="close"]')
+        .hostNodes()
+        .simulate('click');
+    });
+    wrapper.update();
+    expect(popupOf(wrapper).prop('open')).toBe(false);
+    deliver(sustain(32, { severity: 'warning' }));
+    expect(popupOf(wrapper).prop('open')).toBe(false);
+    deliver(event({ conditionId: 'c-2', streamId: 'stream-2', severity: 'critical', eventTimestamp: at(40) }));
+    expect(popupOf(wrapper).props()).toMatchObject({ open: true, variant: 'error', message: 'critical | Incoming' });
+    wrapper.unmount();
+  });
+
+  it('closes by itself when its condition clears', () => {
+    const { wrapper, deliver } = start();
+    deliver(event({ severity: 'critical' }));
+    expect(popupOf(wrapper).prop('open')).toBe(true);
+    deliver(event({ state: 'cleared', eventTimestamp: at(60) }));
+    expect(popupOf(wrapper).prop('open')).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('falls back to the signal id, or "unknown signal", when describe() has no title', () => {
+    const alert = { conditionId: 'c-9', severity: 'warning' as const, provisional: false, eventTimestamp: at(1) };
+    const close = jest.fn();
+    const named = mount(
+      <DetectAlertPopup alert={{ ...alert, signalId: 'test.sig' }} open describe={() => undefined} onClose={close} />
+    );
+    expect(named.find(Snackbar).prop('headline')).toBe('test.sig:');
+    const bare = mount(<DetectAlertPopup alert={alert} open onClose={close} />);
+    expect(bare.find(Snackbar).prop('headline')).toBe('unknown signal:');
+    expect(mount(<DetectAlertPopup open={false} onClose={close} />).find(Snackbar)).toHaveLength(0);
   });
 });

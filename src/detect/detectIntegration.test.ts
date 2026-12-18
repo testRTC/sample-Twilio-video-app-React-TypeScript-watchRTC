@@ -25,7 +25,7 @@ const sdk = (watchRTC as unknown) as {
 /**
  * Payloads in the shape and field order the SDK's payloadOf builds them (watchrtc-sdk 7ee5b63,
  * src/live-windowing/detect-session.ts; 03 "Payload", R-251), with placeholder identifiers. Measured values are left
- * out: the panel shows none.
+ * out here; detectTimeline.test.ts covers them.
  */
 const sdkPayload = (overrides: Partial<DetectPayload>): DetectPayload => ({
   schemaVersion: 1,
@@ -117,7 +117,9 @@ describe('the demo profile copy (S-118 option B)', () => {
 });
 
 describe("the panel's mapping of SDK payloads (FR8.5)", () => {
-  it('groups a raise, refreshes and a clear on retire by peer connection, stream and condition', () => {
+  // Reworked 2026-12-18, RTC-5740 (UI file section 6): grouped by direction, then signal, then condition. The peer
+  // connection and stream ids stay on each event, for the event list's tooltip only.
+  it('groups a raise, refreshes and a clear on retire by direction, signal and condition', () => {
     const timeline = [
       sdkPayload({}),
       sdkPayload({ state: 'refresh', window: 'W2', question: 'Q2', eventTimestamp: 21000 }),
@@ -131,10 +133,11 @@ describe("the panel's mapping of SDK payloads (FR8.5)", () => {
       }),
     ].reduce<DetectTimeline>(addPayload, []);
 
-    expect(timeline.map(pc => pc.peerConnectionId)).toEqual(['test-pc']);
-    expect(timeline[0].streams.map(s => s.streamId)).toEqual(['test-stream']);
-    const [first, second] = timeline[0].streams[0].conditions;
+    expect(timeline.map(d => d.direction)).toEqual(['inbound']);
+    expect(timeline[0].signals.map(s => s.signalId)).toEqual([SIGNAL_1_ID]);
+    const [first, second] = timeline[0].signals[0].conditions;
     expect(first.signalId).toBe(SIGNAL_1_ID);
+    expect(first.events.map(e => `${e.peerConnectionId} ${e.streamId}`)[0]).toBe('test-pc test-stream');
     expect(first.events.map(e => `${e.state} ${e.window}/${e.question}`)).toEqual([
       'raised W1/Q1',
       'refresh W2/Q2',
@@ -142,7 +145,8 @@ describe("the panel's mapping of SDK payloads (FR8.5)", () => {
       'cleared W2/Q2',
     ]);
     expect(raiseToClearMs(first)).toBe(60000);
-    expect(second.clearCause).toBe('observation_ended');
+    expect(first.current.measurement && first.current.measurement.episodeCount).toBe(3);
+    expect(second.current.clearCause).toBe('observation_ended');
   });
 
   // Reworked 2026-11-25, S-119 (APPLIES R-233; FD 11.6.1): a config_error delivered to the listener is never shown
