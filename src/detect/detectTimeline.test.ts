@@ -17,6 +17,8 @@ import {
   openConditionCount,
   orderedConditions,
   orderedSignals,
+  popupLevel,
+  popupSeverity,
   raiseToClearMs,
   relativeTime,
   rowKey,
@@ -264,13 +266,13 @@ describe('the measurement block (UI file section 5.2)', () => {
     expect(measurementLines(condition)).toEqual(['Impaired 10%']);
   });
 
-  // Review of 2026-12-18: the level statistics are not shown.
-  it('does not show the level statistics (severityMetrics)', () => {
+  // Review of 2026-12-18: the level statistics are not shown in the panel; they are kept for the popup's detail.
+  it('does not show the level statistics (severityMetrics), but keeps them for the popup', () => {
     const condition = conditionOf(
       build([raise(22, 'warning'), graded(48, 'warning', { severityMetrics: { pooled: 2.77, p90: 3.1 } })])
     );
     expect(measurementLines(condition)).toEqual([]);
-    expect(condition.current.measurement).not.toHaveProperty('severityMetrics');
+    expect(condition.current.measurement!.severityMetrics).toEqual({ pooled: 2.77, p90: 3.1 });
   });
 });
 
@@ -694,14 +696,120 @@ describe('the degradation popup rule (alertOf)', () => {
     });
   });
 
-  it('words the popup line as band, arrow on an escalation, direction label and unconfirmed', () => {
-    expect(alertMessage(alertOf([], raise(22, 'warning', { direction: 'path' }))!)).toBe('warning | Network path');
-    expect(alertMessage(alertOf(build([raise(22, 'warning')]), raise(28, 'critical'))!)).toBe(
-      'warning -> critical | Incoming'
-    );
-    expect(alertMessage(alertOf([], raise(22, 'warning', { direction: undefined, provisional: true }))!)).toBe(
-      'warning | unconfirmed'
-    );
+  // Review of 2026-12-18: the popup reads as a plain message, not keywords.
+  describe('the popup message', () => {
+    /** The message for `last` arriving on `before`, read against the timeline after it, as the panel does. */
+    const messageFor = (before: DetectPayload[], last: DetectPayload, after: DetectPayload[] = []) => {
+      const start = build(before);
+      const alert = alertOf(start, last)!;
+      return alertMessage(alert, [last, ...after].reduce<DetectTimeline>(addPayload, start));
+    };
+
+    it('says who is affected, how badly, and what to check', () => {
+      expect(messageFor([], raise(22, 'warning'))).toBe('The audio you hear is affected. Check your network.');
+      expect(messageFor([], raise(22, 'critical', { direction: 'outbound' }))).toBe(
+        'The audio others hear from you is badly affected. Check your network.'
+      );
+      expect(messageFor([], raise(22, 'warning', { direction: 'path' }))).toBe(
+        'Your network connection is affected. Check your network.'
+      );
+      expect(messageFor([], raise(22, 'warning', { direction: 'session' }))).toBe(
+        'This call is affected. Check your network.'
+      );
+      expect(messageFor([], raise(22, 'warning', { direction: 'device' }))).toBe(
+        'This device is affected. Check your device.'
+      );
+      expect(messageFor([], raise(22, 'critical', { direction: undefined }))).toBe(
+        'This call is badly affected. Check your network.'
+      );
+    });
+
+    it('says it has got worse on an escalation, until the band changes again', () => {
+      expect(messageFor([raise(22, 'warning')], raise(28, 'critical'))).toBe(
+        'The audio you hear has got worse and is now badly affected. Check your network.'
+      );
+      expect(messageFor([raise(22, 'warning')], raise(28, 'critical'), [raise(64, 'warning')])).toBe(
+        'The audio you hear is affected. Check your network.'
+      );
+      expect(messageFor([raise(22, 'informational')], raise(28, 'warning'), [raise(64, 'informational')])).toBe(
+        'The audio you hear is slightly affected. Check your network.'
+      );
+    });
+
+    it('says when the problem is not confirmed yet, and drops it once confirmed', () => {
+      const provisional = raise(22, 'warning', { provisional: true });
+      expect(messageFor([], provisional)).toBe(
+        'The audio you hear is affected. This is not confirmed yet. Check your network.'
+      );
+      expect(messageFor([], provisional, [sustain(32, 'warning')])).toBe(
+        'The audio you hear is affected. Check your network.'
+      );
+      const alert = alertOf([], provisional)!;
+      expect(alertMessage(alert)).toBe(
+        'The audio you hear is affected. This is not confirmed yet. Check your network.'
+      );
+    });
+
+    it('adds the measured level once a Q3 payload carries it, worded per signal', () => {
+      const emos = { signalId: 'voice.quality.emos' };
+      expect(
+        messageFor([], raise(22, 'critical', emos), [
+          graded(48, 'critical', { ...emos, severityMetrics: { pooled: 2.43 } }),
+        ])
+      ).toBe('The audio you hear is badly affected (estimated MOS 2.4 out of 5). Check your network.');
+      const loss = { signalId: 'voice.loss.outbound', direction: 'outbound' as const };
+      expect(
+        messageFor([], raise(22, 'warning', loss), [
+          graded(48, 'warning', { ...loss, severityMetrics: { pooled: 0.042 } }),
+        ])
+      ).toBe('The audio others hear from you is affected (4.2% of audio packets lost). Check your network.');
+      expect(
+        messageFor([], raise(22, 'critical', loss), [
+          graded(48, 'critical', { ...loss, severityMetrics: { pooled: 0.256 } }),
+        ])
+      ).toBe('The audio others hear from you is badly affected (26% of audio packets lost). Check your network.');
+      const inLoss = { signalId: 'voice.loss.inbound' };
+      expect(
+        messageFor([], raise(22, 'warning', inLoss), [
+          graded(48, 'warning', { ...inLoss, severityMetrics: { pooled: 0.05 } }),
+        ])
+      ).toBe('The audio you hear is affected (5% of audio packets lost). Check your network.');
+      const rtt = { signalId: 'voice.rtt.high', direction: 'path' as const };
+      expect(
+        messageFor([], raise(22, 'warning', rtt), [
+          graded(48, 'warning', { ...rtt, severityMetrics: { pooled: 412.6 } }),
+        ])
+      ).toBe('Your network connection is affected (round-trip delay 413 ms). Check your network.');
+    });
+
+    it('leaves the level out before the first Q3, for a signal with no wording, and for a missing value', () => {
+      const emos = { signalId: 'voice.quality.emos' };
+      expect(messageFor([], raise(22, 'critical', emos), [sustain(32, 'critical', emos)])).toBe(
+        'The audio you hear is badly affected. Check your network.'
+      );
+      const jitter = { signalId: 'voice.jitter.high' };
+      expect(
+        messageFor([], raise(22, 'warning', jitter), [
+          graded(48, 'warning', { ...jitter, severityMetrics: { pooled: 45 } }),
+        ])
+      ).toBe('The audio you hear is affected. Check your network.');
+      expect(
+        messageFor([], raise(22, 'warning', emos), [graded(48, 'warning', { ...emos, severityMetrics: { p90: 3 } })])
+      ).toBe('The audio you hear is affected. Check your network.');
+      expect(popupLevel(undefined)).toBeUndefined();
+      expect(popupLevel(conditionOf(build([raise(22, 'warning', { conditionId: 'c-1', signalId: undefined })])))).toBe(
+        undefined
+      );
+    });
+
+    it('takes the band for the colour from the open condition, else from the alert', () => {
+      const alert = alertOf(build([raise(22, 'warning')]), raise(28, 'critical'))!;
+      expect(popupSeverity(alert, [])).toBe('critical');
+      expect(popupSeverity(alert, build([raise(22, 'warning'), raise(28, 'critical'), raise(64, 'warning')]))).toBe(
+        'warning'
+      );
+      expect(popupSeverity(alert, build([raise(22, 'warning'), raise(28, 'critical'), clear(70)]))).toBe('critical');
+    });
   });
 
   it('reports the popup open while its condition is open, and closed once it clears', () => {

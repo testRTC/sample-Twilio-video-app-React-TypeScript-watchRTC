@@ -45,6 +45,8 @@ export interface Measurement {
   at: number;
   impairedShare?: number;
   impairedShareSpanMs?: number;
+  /** Kept for the popup's measured detail (`popupLevel`); the panel does not show it (review of 2026-12-18). */
+  severityMetrics?: { [metric: string]: number };
   episodeCount?: number;
   routingWorthy?: boolean;
   routingSeverity?: DetectSeverity;
@@ -156,6 +158,8 @@ const measurementOf = (payload: DetectPayload): Measurement => {
   const m: Measurement = { at: payload.eventTimestamp };
   if (typeof payload.impairedShare === 'number') m.impairedShare = payload.impairedShare;
   if (typeof payload.impairedShareSpanMs === 'number') m.impairedShareSpanMs = payload.impairedShareSpanMs;
+  if (payload.severityMetrics && typeof payload.severityMetrics === 'object')
+    m.severityMetrics = payload.severityMetrics;
   if (typeof payload.episodeCount === 'number') m.episodeCount = payload.episodeCount;
   if (payload.routingWorthy !== undefined) m.routingWorthy = payload.routingWorthy;
   if (payload.routingSeverity !== undefined) m.routingSeverity = payload.routingSeverity;
@@ -263,12 +267,69 @@ export function alertOf(timeline: DetectTimeline, payload: DetectPayload): Detec
   return alert;
 }
 
-/** The popup's line under the signal title: "warning -> critical | Incoming", "warning | Network path | unconfirmed". */
-export function alertMessage(alert: DetectAlert): string {
-  const parts = [alert.previousSeverity ? `${alert.previousSeverity} -> ${alert.severity}` : alert.severity];
-  if (alert.direction) parts.push(DIRECTION_LABELS[alert.direction]);
-  if (alert.provisional) parts.push('unconfirmed');
-  return parts.join(' | ');
+/** Who or what the problem affects, as the subject of the popup's sentence. */
+const POPUP_SUBJECTS: { [direction in DetectDirection]: string } = {
+  inbound: 'The audio you hear',
+  outbound: 'The audio others hear from you',
+  path: 'Your network connection',
+  device: 'This device',
+  session: 'This call',
+};
+
+const percent = (fraction: number) => {
+  const value = fraction * 100;
+  return `${value < 10 ? Number(value.toFixed(1)) : Math.round(value)}%`;
+};
+
+/**
+ * How the popup words a signal's measured level (`severityMetrics.pooled` of the newest Q3 payload), so the reader can
+ * see how bad it is. Only for signals whose unit the SDK source states (review of 2026-12-18): the eMOS value is a MOS
+ * score, loss is a fraction of packets, round-trip delay is in ms. Any other signal gets no number.
+ */
+const POPUP_LEVELS: { [signalId: string]: (pooled: number) => string } = {
+  'voice.quality.emos': v => `estimated MOS ${v.toFixed(1)} out of 5`,
+  'voice.loss.inbound': v => `${percent(v)} of audio packets lost`,
+  'voice.loss.outbound': v => `${percent(v)} of audio packets lost`,
+  'voice.rtt.high': v => `round-trip delay ${Math.round(v)} ms`,
+};
+
+/** The measured detail for the popup, or undefined before the first Q3 payload or for a signal with no wording. */
+export function popupLevel(condition: ConditionTimeline | undefined): string | undefined {
+  if (!condition || !condition.signalId) return undefined;
+  const word = POPUP_LEVELS[condition.signalId];
+  const m = condition.current.measurement;
+  const pooled = m && m.severityMetrics ? m.severityMetrics.pooled : undefined;
+  return word && typeof pooled === 'number' && isFinite(pooled) ? word(pooled) : undefined;
+}
+
+/**
+ * The popup's band: the condition's current band while it is open, so a later downgrade is reflected; the alert's
+ * band otherwise.
+ */
+export function popupSeverity(alert: DetectAlert, timeline: DetectTimeline): DetectSeverity {
+  const found = findCondition(timeline, alert.conditionId);
+  return (found && isOpen(found.condition) && found.condition.current.severity) || alert.severity;
+}
+
+/**
+ * The popup's message under the signal title, as plain sentences (review of 2026-12-18), for example "The audio you
+ * hear is badly affected (estimated MOS 2.4 out of 5). Check your network." The measured detail is shown only when
+ * known; "has got worse" only while the condition stays at the band it escalated to.
+ */
+export function alertMessage(alert: DetectAlert, timeline: DetectTimeline = []): string {
+  const found = findCondition(timeline, alert.conditionId);
+  const severity = popupSeverity(alert, timeline);
+  const subject = alert.direction ? POPUP_SUBJECTS[alert.direction] : 'This call';
+  const how = severity === 'critical' ? 'badly affected' : severity === 'warning' ? 'affected' : 'slightly affected';
+  const worse = alert.previousSeverity !== undefined && severity === alert.severity;
+  const level = popupLevel(found && found.condition);
+  const provisional = found && isOpen(found.condition) ? found.condition.current.provisional : alert.provisional;
+  const sentences = [
+    `${subject} ${worse ? `has got worse and is now ${how}` : `is ${how}`}${level ? ` (${level})` : ''}.`,
+  ];
+  if (provisional) sentences.push('This is not confirmed yet.');
+  sentences.push(alert.direction === 'device' ? 'Check your device.' : 'Check your network.');
+  return sentences.join(' ');
 }
 
 /** True while the condition the popup is about is still open: the popup closes by itself when it clears. */

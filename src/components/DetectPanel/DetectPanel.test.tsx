@@ -3,7 +3,7 @@ import { act } from 'react-dom/test-utils';
 import { mount, ReactWrapper } from 'enzyme';
 import watchRTC from '@testrtc/watchrtc-sdk';
 
-import DetectPanel, { DetectAlertPopup, DetectPanelView } from './DetectPanel';
+import DetectPanel, { DetectAlertPopup, DetectPanelView, MAX_POPUPS } from './DetectPanel';
 import Snackbar from '../Snackbar/Snackbar';
 import { addPayload, DetectTimeline } from '../../detect/detectTimeline';
 import { DetectPayload } from '../../detect/detectPayload';
@@ -110,13 +110,14 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
     expect(byTestId(view(build(SECTION_5_4), at(200)), 'detect-signal-summary').text()).toBe('cleared | lasted 62 s');
   });
 
-  // Section 5.0, after the clear: the direction group stays open and reads "clear"; the signal group collapses to its
-  // title and its "cleared | lasted" line; the condition stays for the session (decision 9.4).
+  // Section 5.0, after the clear: the direction group stays open; the signal group collapses to its title and its
+  // "cleared | lasted" line; the condition stays for the session (decision 9.4). Review of 2026-12-18: the direction
+  // header no longer reads "clear"; it shows its label alone.
   it('after the clear, keeps the direction group open and collapses the signal group to its summary', () => {
     const wrapper = view(build(SECTION_5_4), at(200));
     const direction = byTestId(wrapper, 'detect-direction-header');
     expect(expandedOf(direction)).toBe(true);
-    expect(direction.text()).toContain('clear');
+    expect(direction.text()).toBe('▾ Incoming');
     expect(expandedOf(byTestId(wrapper, 'detect-signal-header'))).toBe(false);
     expect(byTestId(wrapper, 'detect-open-count').text()).toBe('none open');
     expect(byTestId(wrapper, 'detect-condition')).toHaveLength(0);
@@ -269,7 +270,7 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
     it('collapses a signal group with nothing open, and one whose worst open band is informational', () => {
       const cleared = view(build([event({}), event({ state: 'cleared', eventTimestamp: at(40) })]), at(60));
       expect(expandedOf(byTestId(cleared, 'detect-signal-header'))).toBe(false);
-      expect(byTestId(cleared, 'detect-direction-header').text()).toContain('clear');
+      expect(byTestId(cleared, 'detect-direction-header').text()).not.toMatch(/clear/);
       const informational = view(build([event({ severity: 'informational' })]));
       expect(expandedOf(byTestId(informational, 'detect-direction-header'))).toBe(false);
       openAll(informational);
@@ -295,6 +296,7 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
     });
 
     // Section 11: "A raise at warning or critical expands its group, unless the group is pinned closed." Decision 9.3.
+    // Review of 2026-12-18: there is no pin, so such a raise always expands its group.
     it('opens a group on a raise at warning or critical, even one the viewer collapsed', () => {
       const first = build([event({ severity: 'informational' })]);
       const wrapper = view(first);
@@ -320,36 +322,22 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
       expect(expandedOf(byTestId(wrapper, 'detect-direction-header'))).toBe(true);
     });
 
-    it('keeps a group pinned closed shut on a raise, and lets it open again once unpinned', () => {
+    // Review of 2026-12-18: no pin button on any header, open or collapsed; each header has its toggle only.
+    it('shows no pin button on a collapsed or an open group', () => {
       const first = build([event({})]);
       const wrapper = view(first);
       toggle(byTestId(wrapper, 'detect-direction-header')).simulate('click');
       wrapper.update();
-      const pin = byTestId(wrapper, 'detect-direction-header')
-        .find('button')
-        .at(1);
-      expect(pin.text()).toBe('pin');
-      pin.simulate('click');
-      wrapper.update();
-      expect(
-        byTestId(wrapper, 'detect-direction-header')
-          .find('button')
-          .at(1)
-          .text()
-      ).toBe('unpin');
-      wrapper.setProps({ timeline: addPayload(first, event({ severity: 'critical', eventTimestamp: at(30) })) });
-      wrapper.update();
       expect(expandedOf(byTestId(wrapper, 'detect-direction-header'))).toBe(false);
-      // Pinned, the header still shows the worst band, so the viewer can see the escalation.
-      expect(byTestId(wrapper, 'detect-direction-header').text()).toContain('critical');
-
-      // Unpinned, the escalation that arrived while it was pinned opens it.
-      byTestId(wrapper, 'detect-direction-header')
-        .find('button')
-        .at(1)
-        .simulate('click');
-      wrapper.update();
-      expect(expandedOf(byTestId(wrapper, 'detect-direction-header'))).toBe(true);
+      expect(byTestId(wrapper, 'detect-direction-header').find('button')).toHaveLength(1);
+      expect(byTestId(wrapper, 'detect-direction-header').text()).toBe('▸ Incomingwarning');
+      openAll(wrapper);
+      const headers = [
+        ...byTestId(wrapper, 'detect-direction-header').map(h => h),
+        ...byTestId(wrapper, 'detect-signal-header').map(h => h),
+      ];
+      headers.forEach(h => expect(h.find('button')).toHaveLength(1));
+      expect(wrapper.text()).not.toMatch(/\bpin\b|unpin/);
     });
 
     // Section 11: "The group header shows the worst severity and the count of open conditions, and does not change on a
@@ -503,28 +491,34 @@ describe('the degradation popup', () => {
   };
   afterEach(() => sdk.detect.describe.mockReset());
 
-  it('shows nothing before a problem, then the signal title, band and direction for a new warning', () => {
+  it('shows nothing before a problem, then the signal title and a plain message for a new warning', () => {
     const { wrapper, deliver } = start();
     expect(popupOf(wrapper)).toHaveLength(0);
     deliver(event({ direction: 'path' }));
     const popup = popupOf(wrapper);
     expect(popup.props()).toMatchObject({
       headline: 'test loss title:',
-      message: 'warning | Network path',
+      message: 'Your network connection is affected. Check your network.',
       variant: 'warning',
       open: true,
     });
     wrapper.unmount();
   });
 
-  it('turns red with an arrow on an escalation to critical, and ignores a sustain or a Q3 close', () => {
+  it('turns red and says it got worse on an escalation, and is not reopened by a sustain or a Q3 close', () => {
     const { wrapper, deliver } = start();
     deliver(event({}));
     deliver(event({ severity: 'critical', eventTimestamp: at(28) }));
-    expect(popupOf(wrapper).props()).toMatchObject({ message: 'warning -> critical | Incoming', variant: 'error' });
+    expect(popupOf(wrapper).props()).toMatchObject({
+      message: 'The audio you hear has got worse and is now badly affected. Check your network.',
+      variant: 'error',
+    });
     deliver(sustain(32));
     deliver(graded(48, { routingWorthy: true }));
-    expect(popupOf(wrapper).props()).toMatchObject({ message: 'warning -> critical | Incoming', open: true });
+    expect(popupOf(wrapper).props()).toMatchObject({
+      message: 'The audio you hear has got worse and is now badly affected. Check your network.',
+      open: true,
+    });
     wrapper.unmount();
   });
 
@@ -538,11 +532,34 @@ describe('the degradation popup', () => {
         .simulate('click');
     });
     wrapper.update();
-    expect(popupOf(wrapper).prop('open')).toBe(false);
+    expect(popupOf(wrapper)).toHaveLength(0);
     deliver(sustain(32, { severity: 'warning' }));
-    expect(popupOf(wrapper).prop('open')).toBe(false);
+    expect(popupOf(wrapper)).toHaveLength(0);
     deliver(event({ conditionId: 'c-2', streamId: 'stream-2', severity: 'critical', eventTimestamp: at(40) }));
-    expect(popupOf(wrapper).props()).toMatchObject({ open: true, variant: 'error', message: 'critical | Incoming' });
+    expect(popupOf(wrapper).props()).toMatchObject({
+      open: true,
+      variant: 'error',
+      message: 'The audio you hear is badly affected. Check your network.',
+    });
+    wrapper.unmount();
+  });
+
+  it('adds the measured level when the Q3 payload arrives, and follows a downgrade while open', () => {
+    const { wrapper, deliver } = start();
+    deliver(event({ severity: 'critical' }));
+    expect(popupOf(wrapper).prop('message')).toBe('The audio you hear is badly affected. Check your network.');
+    deliver(graded(48, { severityMetrics: { pooled: 0.12, p90: 0.2 } }));
+    expect(popupOf(wrapper).props()).toMatchObject({
+      message: 'The audio you hear is badly affected (12% of audio packets lost). Check your network.',
+      variant: 'error',
+      open: true,
+    });
+    deliver(event({ severity: 'warning', window: 'W2', question: 'Q2', eventTimestamp: at(64) }));
+    expect(popupOf(wrapper).props()).toMatchObject({
+      message: 'The audio you hear is affected (12% of audio packets lost). Check your network.',
+      variant: 'warning',
+      open: true,
+    });
     wrapper.unmount();
   });
 
@@ -551,8 +568,76 @@ describe('the degradation popup', () => {
     deliver(event({ severity: 'critical' }));
     expect(popupOf(wrapper).prop('open')).toBe(true);
     deliver(event({ state: 'cleared', eventTimestamp: at(60) }));
-    expect(popupOf(wrapper).prop('open')).toBe(false);
+    expect(popupOf(wrapper)).toHaveLength(0);
+    expect(byTestId(wrapper, 'detect-popups')).toHaveLength(0);
     wrapper.unmount();
+  });
+
+  // Review of 2026-12-18: popups stack, one per open problem, newest on top.
+  describe('stacking', () => {
+    const rtt = (o: Partial<DetectPayload> = {}) =>
+      event({ signalId: 'voice.rtt.high', direction: 'path', conditionId: 'c-rtt', streamId: undefined, ...o });
+    const messages = (wrapper: ReactWrapper) => popupOf(wrapper).map(p => p.prop('message'));
+
+    it('shows one popup per problem when two signals raise at the same time, newest on top', () => {
+      const { wrapper, deliver } = start();
+      deliver(event({ severity: 'critical' }));
+      deliver(rtt());
+      expect(byTestId(wrapper, 'detect-popups')).toHaveLength(1);
+      expect(popupOf(wrapper).map(p => [p.prop('headline'), p.prop('variant'), p.prop('open')])).toEqual([
+        ['test rtt title:', 'warning', true],
+        ['test loss title:', 'error', true],
+      ]);
+      wrapper.unmount();
+    });
+
+    it('closes only the popup whose close button was pressed', () => {
+      const { wrapper, deliver } = start();
+      deliver(event({ severity: 'critical' }));
+      deliver(rtt());
+      act(() => {
+        wrapper
+          .find('button[aria-label="close"]')
+          .hostNodes()
+          .at(0)
+          .simulate('click');
+      });
+      wrapper.update();
+      expect(popupOf(wrapper).map(p => p.prop('headline'))).toEqual(['test loss title:']);
+      wrapper.unmount();
+    });
+
+    it('closes only the popup whose problem cleared', () => {
+      const { wrapper, deliver } = start();
+      deliver(event({ severity: 'critical' }));
+      deliver(rtt());
+      deliver(event({ state: 'cleared', eventTimestamp: at(60) }));
+      expect(popupOf(wrapper).map(p => p.prop('headline'))).toEqual(['test rtt title:']);
+      wrapper.unmount();
+    });
+
+    it('moves an escalated problem to the top and updates it, with no second popup for it', () => {
+      const { wrapper, deliver } = start();
+      deliver(event({}));
+      deliver(rtt());
+      deliver(event({ severity: 'critical', eventTimestamp: at(28) }));
+      expect(messages(wrapper)).toEqual([
+        'The audio you hear has got worse and is now badly affected. Check your network.',
+        'Your network connection is affected. Check your network.',
+      ]);
+      wrapper.unmount();
+    });
+
+    it(`shows at most ${MAX_POPUPS}, the newest, and an older one again once a newer one closes`, () => {
+      const { wrapper, deliver } = start();
+      const ids = ['c-1', 'c-2', 'c-3', 'c-4', 'c-5'];
+      ids.forEach((conditionId, i) => deliver(event({ conditionId, streamId: `s-${i}`, eventTimestamp: at(20 + i) })));
+      const shownKeys = () => wrapper.find(DetectAlertPopup).map(p => p.prop('alert')!.conditionId);
+      expect(shownKeys()).toEqual(['c-5', 'c-4', 'c-3', 'c-2']);
+      deliver(event({ state: 'cleared', conditionId: 'c-5', streamId: 's-4', eventTimestamp: at(60) }));
+      expect(shownKeys()).toEqual(['c-4', 'c-3', 'c-2', 'c-1']);
+      wrapper.unmount();
+    });
   });
 
   it('falls back to the signal id, or "unknown signal", when describe() has no title', () => {

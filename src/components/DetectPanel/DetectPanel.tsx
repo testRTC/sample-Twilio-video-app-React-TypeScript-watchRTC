@@ -24,6 +24,7 @@ import {
   openConditionCount,
   orderedConditions,
   orderedSignals,
+  popupSeverity,
   relativeTime,
   SignalGroup,
   signalSummaryLine,
@@ -51,6 +52,23 @@ const SEVERITY_COLOURS: { [severity in DetectSeverity]: string } = {
 };
 
 const useStyles = makeStyles({
+  // The popup stack, top-right (where the app's other popups show). Each card is the app's Snackbar; inside the stack
+  // it flows in the column instead of being fixed at the same spot, so cards sit one under another.
+  popupStack: {
+    position: 'fixed',
+    top: '24px',
+    right: '24px',
+    zIndex: 1400,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    '& > *': {
+      marginBottom: '8px',
+    },
+    '& .MuiSnackbar-root': {
+      position: 'static',
+    },
+  },
   panel: {
     position: 'fixed',
     top: '1em',
@@ -99,15 +117,6 @@ const useStyles = makeStyles({
     cursor: 'pointer',
     font: 'inherit',
     textAlign: 'left',
-  },
-  pin: {
-    border: '1px solid #bbb',
-    borderRadius: '3px',
-    background: 'none',
-    padding: '0 0.3em',
-    cursor: 'pointer',
-    font: 'inherit',
-    fontSize: '0.7rem',
   },
   measuring: {
     fontStyle: 'italic',
@@ -167,13 +176,12 @@ interface GroupChoice {
 
 interface ViewState {
   choices: { [groupKey: string]: GroupChoice };
-  pinned: { [groupKey: string]: boolean };
   eventsOpen: { [conditionId: string]: boolean };
 }
 
 /**
- * Section 5.3 and decision 9.3: a group pinned closed stays closed. Otherwise the viewer's choice holds until a new
- * raise at warning or critical arrives in the group, which opens it. With no choice, the default applies:
+ * Section 5.3: the viewer's choice holds until a new raise at warning or critical arrives in the group, which opens
+ * it. There is no pin (review of 2026-12-18): such a raise always opens the group. With no choice, the default applies:
  * - a signal group is collapsed when nothing in it is open, or its worst open band is informational (section 5.3);
  * - a direction group is open once a raise at warning or critical has arrived in it, and stays open after the clear,
  *   so the cleared condition can be reviewed (the after-clear layout of section 5.0, decision 9.4).
@@ -182,7 +190,6 @@ const defaultOpen = (level: 'direction' | 'signal', summary: GroupSummary) =>
   level === 'direction' ? summary.alertingRaises > 0 : !collapsedByDefault(summary);
 
 function expanded(view: ViewState, key: string, summary: GroupSummary, level: 'direction' | 'signal'): boolean {
-  if (view.pinned[key]) return false;
   const choice = view.choices[key];
   if (choice) return summary.alertingRaises > choice.alertingRaises ? true : choice.open;
   return defaultOpen(level, summary);
@@ -195,44 +202,31 @@ interface GroupControlsProps {
   summary: GroupSummary;
   view: ViewState;
   onToggle: (key: string, summary: GroupSummary, open: boolean) => void;
-  onPin: (key: string, pinned: boolean) => void;
   trailing?: React.ReactNode;
   testId: string;
 }
 
-function GroupHeader({ groupKey, level, label, summary, view, onToggle, onPin, trailing, testId }: GroupControlsProps) {
+function GroupHeader({ groupKey, level, label, summary, view, onToggle, trailing, testId }: GroupControlsProps) {
   const classes = useStyles();
   const open = expanded(view, groupKey, summary, level);
-  const pinned = !!view.pinned[groupKey];
   return (
     <div className={classes.groupHeader} data-testid={testId}>
       <button
         type="button"
         className={`${classes.toggle} ${classes.grow}`}
         aria-expanded={open}
-        disabled={pinned}
         onClick={() => onToggle(groupKey, summary, !open)}
       >
         {open ? '▾' : '▸'} {label}
       </button>
       {trailing}
-      {!open && (
-        <button
-          type="button"
-          className={classes.pin}
-          aria-pressed={pinned}
-          title={pinned ? 'Let new problems open this group' : 'Keep this group closed, even for a new problem'}
-          onClick={() => onPin(groupKey, !pinned)}
-        >
-          {pinned ? 'unpin' : 'pin'}
-        </button>
-      )}
     </div>
   );
 }
 
+/** The worst open band, in its colour; nothing when no condition is open (review of 2026-12-18: no "clear" word). */
 function SeverityWord({ severity }: { severity?: DetectSeverity }) {
-  if (!severity) return <span>clear</span>;
+  if (!severity) return null;
   return <strong style={{ color: SEVERITY_COLOURS[severity] }}>{severity}</strong>;
 }
 
@@ -336,11 +330,10 @@ export function DetectPanelView({
   startedAt?: number;
 }) {
   const classes = useStyles();
-  const [view, setView] = useState<ViewState>({ choices: {}, pinned: {}, eventsOpen: {} });
+  const [view, setView] = useState<ViewState>({ choices: {}, eventsOpen: {} });
 
   const onToggle = (key: string, summary: GroupSummary, open: boolean) =>
     setView(v => ({ ...v, choices: { ...v.choices, [key]: { open, alertingRaises: summary.alertingRaises } } }));
-  const onPin = (key: string, pinned: boolean) => setView(v => ({ ...v, pinned: { ...v.pinned, [key]: pinned } }));
   const onToggleEvents = (conditionId: string) =>
     setView(v => ({ ...v, eventsOpen: { ...v.eventsOpen, [conditionId]: !v.eventsOpen[conditionId] } }));
 
@@ -363,7 +356,6 @@ export function DetectPanelView({
           summary={summary}
           view={view}
           onToggle={onToggle}
-          onPin={onPin}
           testId="detect-signal-header"
         />
         <div className={classes.body}>
@@ -421,7 +413,6 @@ export function DetectPanelView({
               summary={summary}
               view={view}
               onToggle={onToggle}
-              onPin={onPin}
               trailing={<SeverityWord severity={summary.worst} />}
               testId="detect-direction-header"
             />
@@ -435,53 +426,96 @@ export function DetectPanelView({
 
 /**
  * The degradation popup (review of 2026-12-18): the app's own top-right Snackbar, for a new problem at warning or
- * critical (`alertOf`). The title comes from `describe()`, like the panel's; the line under it is the band (with its
- * arrow on an escalation) and the direction label. Red for critical, orange for warning.
+ * critical (`alertOf`). The title comes from `describe()`, like the panel's; the message under it is plain sentences
+ * (`alertMessage`): who is affected, how badly, the measured level when known, and what to check. It follows the
+ * condition while open, so a Q3 measurement or a downgrade updates it. Red for critical, orange otherwise.
  */
 export function DetectAlertPopup({
   alert,
   open,
   describe,
   onClose,
+  timeline = [],
 }: {
   alert?: DetectAlert;
   open: boolean;
   describe?: DescribeSignal;
   onClose: () => void;
+  timeline?: DetectTimeline;
 }) {
   if (!alert) return null;
   const text = alert.signalId && describe ? describe(alert.signalId) : undefined;
   return (
     <Snackbar
       headline={`${text ? text.title : alert.signalId || 'unknown signal'}:`}
-      message={alertMessage(alert)}
-      variant={alert.severity === 'critical' ? 'error' : 'warning'}
+      message={alertMessage(alert, timeline)}
+      variant={popupSeverity(alert, timeline) === 'critical' ? 'error' : 'warning'}
       open={open}
       handleClose={onClose}
     />
   );
 }
 
-interface PanelState {
+/** The most popups shown at once; older ones show again as newer ones close. Every problem stays in the panel. */
+export const MAX_POPUPS = 4;
+
+/**
+ * The stacked popups (review of 2026-12-18): one card per open problem, newest on top, top-right. Each card has its
+ * own close button and closes by itself when its problem clears.
+ */
+export function DetectAlertStack({
+  alerts,
+  timeline,
+  describe,
+  onClose,
+}: {
+  alerts: DetectAlert[];
   timeline: DetectTimeline;
-  /** The newest popup; a newer problem replaces it. */
-  alert?: DetectAlert;
-  /** True once the viewer closed the current popup. */
-  dismissed: boolean;
+  describe?: DescribeSignal;
+  onClose: (conditionId: string) => void;
+}) {
+  const classes = useStyles();
+  if (!alerts.length) return null;
+  return (
+    <div className={classes.popupStack} data-testid="detect-popups">
+      {alerts.slice(0, MAX_POPUPS).map(alert => (
+        <DetectAlertPopup
+          key={alert.conditionId}
+          alert={alert}
+          open
+          timeline={timeline}
+          describe={describe}
+          onClose={() => onClose(alert.conditionId)}
+        />
+      ))}
+    </div>
+  );
 }
 
-type PanelAction = { type: 'payload'; payload: DetectPayload } | { type: 'dismiss' };
+interface PanelState {
+  timeline: DetectTimeline;
+  /** One popup per open problem the viewer has not closed, newest first. */
+  alerts: DetectAlert[];
+}
 
-/** Adds a payload to the timeline and, for a new problem, makes it the popup; or closes the popup. Pure. */
+type PanelAction = { type: 'payload'; payload: DetectPayload } | { type: 'dismiss'; conditionId: string };
+
+/**
+ * Adds a payload to the timeline. A new problem puts its popup on top (an escalation of a condition that already has
+ * one replaces it); a popup goes when its condition clears or the viewer closes it. Pure.
+ */
 export function panelReducer(state: PanelState, action: PanelAction): PanelState {
-  if (action.type === 'dismiss') return { ...state, dismissed: true };
+  if (action.type === 'dismiss') {
+    return { ...state, alerts: state.alerts.filter(a => a.conditionId !== action.conditionId) };
+  }
   const alert = alertOf(state.timeline, action.payload);
   const timeline = addPayload(state.timeline, action.payload);
-  return alert ? { timeline, alert, dismissed: false } : { ...state, timeline };
+  const kept = state.alerts.filter(a => (!alert || a.conditionId !== alert.conditionId) && alertStillOpen(timeline, a));
+  return { timeline, alerts: alert ? [alert, ...kept] : kept };
 }
 
 export default function DetectPanel() {
-  const [{ timeline, alert, dismissed }, dispatch] = useReducer(panelReducer, { timeline: [], dismissed: false });
+  const [{ timeline, alerts }, dispatch] = useReducer(panelReducer, { timeline: [], alerts: [] });
   const [startedAt] = useState(() => Date.now());
   const [now, setNow] = useState(() => Date.now());
 
@@ -499,11 +533,11 @@ export default function DetectPanel() {
   return (
     <>
       <DetectPanelView timeline={timeline} describe={describeDetectSignal} now={now} startedAt={startedAt} />
-      <DetectAlertPopup
-        alert={alert}
-        open={!!alert && !dismissed && alertStillOpen(timeline, alert)}
+      <DetectAlertStack
+        alerts={alerts}
+        timeline={timeline}
         describe={describeDetectSignal}
-        onClose={() => dispatch({ type: 'dismiss' })}
+        onClose={conditionId => dispatch({ type: 'dismiss', conditionId })}
       />
     </>
   );
