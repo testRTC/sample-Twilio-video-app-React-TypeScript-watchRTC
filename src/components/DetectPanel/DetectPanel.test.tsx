@@ -100,27 +100,47 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
     expect(direction.text()).toContain('Incoming');
     expect(direction.text()).toContain('critical');
     expect(byTestId(wrapper, 'detect-signal-header').text()).toContain('test loss title');
-    expect(byTestId(wrapper, 'detect-signal-summary').text()).toBe('critical | open for 28 s');
+    expect(byTestId(wrapper, 'detect-headline').text()).toBe('critical | open for 28 s');
     expect(wrapper.text()).toContain('test loss description');
+  });
+
+  // Message 026e0f42: the signal group is a heading. It carries the title and the description and nothing else, and a
+  // thin rule separates it from the conditions below.
+  it('gives the signal group its title and description only, with a rule under them', () => {
+    const wrapper = view(build(SECTION_5_4.slice(0, 5)));
+    expect(byTestId(wrapper, 'detect-signal-header').text()).toBe('▾ test loss title');
+    expect(byTestId(wrapper, 'detect-signal-description').text()).toBe('test loss description');
+    expect(byTestId(wrapper, 'detect-signal-rule')).toHaveLength(1);
+    expect(byTestId(wrapper, 'detect-headline')).toHaveLength(1);
   });
 
   // Section 11: "Elapsed time is shown while a condition is open."
   it('shows the elapsed time while open, and the span after the clear', () => {
-    expect(byTestId(view(build([event({})]), at(50)), 'detect-signal-summary').text()).toBe('warning | open for 28 s');
-    expect(byTestId(view(build(SECTION_5_4), at(200)), 'detect-signal-summary').text()).toBe('cleared | lasted 62 s');
+    expect(byTestId(view(build([event({})]), at(50)), 'detect-headline').text()).toBe('warning | open for 28 s');
+    const cleared = view(build(SECTION_5_4), at(200));
+    openAll(cleared);
+    expect(byTestId(cleared, 'detect-headline').text()).toBe('cleared | lasted 62 s');
   });
 
-  // Section 5.0, after the clear: the direction group stays open; the signal group collapses to its title and its
-  // "cleared | lasted" line; the condition stays for the session (decision 9.4). Review of 2026-12-18: the direction
-  // header no longer reads "clear"; it shows its label alone.
-  it('after the clear, keeps the direction group open and collapses the signal group to its summary', () => {
+  // Section 5.0, after the clear: the direction group stays open; the signal group collapses to its title; the
+  // condition stays for the session (decision 9.4). Review of 2026-12-18: the direction header no longer reads
+  // "clear"; it shows its label alone. Message 8f8a071f: the count reads "all clear" when nothing is open.
+  it('after the clear, keeps the direction group open and collapses the signal group to its title', () => {
     const wrapper = view(build(SECTION_5_4), at(200));
     const direction = byTestId(wrapper, 'detect-direction-header');
     expect(expandedOf(direction)).toBe(true);
     expect(direction.text()).toBe('▾ Incoming');
     expect(expandedOf(byTestId(wrapper, 'detect-signal-header'))).toBe(false);
-    expect(byTestId(wrapper, 'detect-open-count').text()).toBe('none open');
+    expect(byTestId(wrapper, 'detect-open-count').text()).toBe('all clear');
     expect(byTestId(wrapper, 'detect-condition')).toHaveLength(0);
+  });
+
+  // Message 8f8a071f: three states, never merged. Nothing ever seen, something open, everything cleared.
+  it('reads "No Detect events yet." before the first raise, "<n> open" while open, and "all clear" after', () => {
+    expect(view([]).text()).toContain('No Detect events yet.');
+    expect(byTestId(view([]), 'detect-open-count')).toHaveLength(0);
+    expect(byTestId(view(build(SECTION_5_4.slice(0, 5))), 'detect-open-count').text()).toBe('1 open');
+    expect(byTestId(view(build(SECTION_5_4), at(200)), 'detect-open-count').text()).toBe('all clear');
   });
 
   // Section 11: "A group label is Incoming, Outgoing, Network path, This device or This session, and nothing longer."
@@ -179,12 +199,46 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
     expect(byTestId(notWorthy, 'detect-routing-chip').prop('className')).toMatch(/routingChip/);
   });
 
-  // Section 11: "A condition that opens and clears with no Q3 payload shows measuring for its whole life and never a
-  // number."
-  it('keeps "measuring" for a condition that opens and clears with no Q3 payload', () => {
+  // Message 9aacf201: "measuring" is false once the condition is over, and no Q3 payload can arrive for a cleared
+  // condition, so the line is final.
+  it('reads "not graded" for a condition that opens and clears with no Q3 payload', () => {
     const wrapper = view(build([event({}), event({ state: 'cleared', eventTimestamp: at(40) })]), at(60));
     openAll(wrapper);
-    expect(byTestId(wrapper, 'detect-measurement').text()).toBe('measuring');
+    expect(byTestId(wrapper, 'detect-measurement').text()).toBe('not graded');
+  });
+
+  // Message 9aacf201: on a clear the block becomes one past-tense line, anchored to the time it was graded, and the
+  // red "need escalation" box goes with it.
+  it('turns the measurement block past tense on a clear, and drops the need-escalation box', () => {
+    const open = view(build(SECTION_5_4.slice(0, 5)));
+    expect(byTestId(open, 'detect-measurement').text()).toContain('Impaired 58% of the last 48 s');
+    expect(byTestId(open, 'detect-escalation')).toHaveLength(1);
+    const cleared = view(build(SECTION_5_4), at(200));
+    openAll(cleared);
+    expect(byTestId(cleared, 'detect-measurement').text()).toBe(
+      'Graded at 00:48 | impaired 58% of 48 s | escalation was needed'
+    );
+    expect(byTestId(cleared, 'detect-escalation')).toHaveLength(0);
+  });
+
+  // Message 9aacf201: one signal on several streams stacks several conditions under one title; a stream number tells
+  // them apart, and a rule separates them.
+  it('labels each condition with its stream when a signal group holds more than one', () => {
+    const wrapper = view(
+      build([
+        event({ conditionId: 'c-1', streamId: 'stream-1', severity: 'critical' }),
+        event({ conditionId: 'c-2', streamId: 'stream-2', severity: 'critical', eventTimestamp: at(24) }),
+      ])
+    );
+    openAll(wrapper);
+    expect(byTestId(wrapper, 'detect-headline').map(h => h.text())).toEqual([
+      'stream 1 | critical | open for 28 s',
+      'stream 2 | critical | open for 26 s',
+    ]);
+    expect(byTestId(wrapper, 'detect-condition-rule')).toHaveLength(1);
+    expect(byTestId(view(build([event({ severity: 'critical' })])), 'detect-headline').text()).toBe(
+      'critical | open for 28 s'
+    );
   });
 
   // Section 11: "A payload with no direction, no impairedShare and no severityMetrics still renders, with those parts
@@ -283,15 +337,16 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
       expect(expandedOf(byTestId(warning, 'detect-signal-header'))).toBe(true);
     });
 
-    it('keeps a collapsed group to its header and summary line', () => {
+    it('keeps a collapsed signal group to its title alone', () => {
       const wrapper = view(build([event({ severity: 'informational' })]));
       openAll(wrapper);
       const signal = byTestId(wrapper, 'detect-signal-header');
       toggle(signal).simulate('click');
       wrapper.update();
       expect(expandedOf(byTestId(wrapper, 'detect-signal-header'))).toBe(false);
-      expect(byTestId(wrapper, 'detect-signal-summary').text()).toBe('informational | open for 28 s');
+      expect(byTestId(wrapper, 'detect-signal-header').text()).toBe('▸ test loss title');
       expect(byTestId(wrapper, 'detect-condition')).toHaveLength(0);
+      expect(byTestId(wrapper, 'detect-signal-description')).toHaveLength(0);
       expect(wrapper.text()).not.toContain('test loss description');
     });
 
@@ -350,7 +405,6 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
           byTestId(wrapper, 'detect-open-count').text(),
           ...byTestId(wrapper, 'detect-direction-header').map(h => h.text()),
           ...byTestId(wrapper, 'detect-signal-header').map(h => h.text()),
-          ...byTestId(wrapper, 'detect-signal-summary').map(h => h.text()),
         ].join('\n');
       const snapshot = headers();
       expect(snapshot).toContain('2 open');
@@ -445,7 +499,7 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
         });
       deliver(event({ severity: 'critical' }));
       wrapper.update();
-      expect(byTestId(wrapper, 'detect-signal-summary').text()).toBe('critical | open for 0 s');
+      expect(byTestId(wrapper, 'detect-headline').text()).toBe('critical | open for 0 s');
 
       toggle(byTestId(wrapper, 'detect-direction-header')).simulate('click');
       wrapper.update();
@@ -464,7 +518,7 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
           .text()
       ).toContain('Events (3)');
       expect(byTestId(wrapper, 'detect-event-row')).toHaveLength(3);
-      expect(byTestId(wrapper, 'detect-signal-summary').text()).toBe('critical | open for 28 s');
+      expect(byTestId(wrapper, 'detect-headline').text()).toBe('critical | open for 28 s');
       wrapper.unmount();
     } finally {
       now.mockRestore();

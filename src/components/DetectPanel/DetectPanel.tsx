@@ -27,7 +27,7 @@ import {
   popupSeverity,
   relativeTime,
   SignalGroup,
-  signalSummaryLine,
+  streamLabels,
   summarize,
 } from '../../detect/detectTimeline';
 
@@ -36,11 +36,17 @@ import {
  * the left, rendered only when the demo Detect switch (`?detect=1`) is on. Fed only by the SDK's `onDetect` (S-120,
  * R-222); a `config_error` is never shown here (S-119, R-233).
  *
- * A tree of collapsible groups: who it affects (`direction`), then signal, then condition. Each condition shows a
- * headline (band, open or cleared, elapsed time), the signal's description from `describe()`, the measurement block
- * of its newest Q3 payload ("measuring" before the first one), and a collapsed event list. A refresh updates values in
- * place and never adds a row to the user-facing part. Raw codes and ids appear only in the event list's tooltips. No
- * threshold value appears anywhere (FR8.4); measured values are shown (decision 9.1: the fork is private).
+ * A tree of collapsible groups: who it affects (`direction`), then signal, then condition.
+ *
+ * A signal group shows its title and its `describe()` description, and nothing else (message 026e0f42): it is a
+ * heading, not a condition, so it carries no state, no duration and no count. A thin rule separates it from the
+ * conditions below, and from each other where a signal holds several.
+ *
+ * Each condition shows its own headline (its stream label where the signal holds more than one series, then the band,
+ * open or cleared, and the elapsed time), the measurement block of its newest Q3 payload ("measuring" before the
+ * first one, past tense once cleared), and a collapsed event list. A refresh updates values in place and never adds a
+ * row to the user-facing part. Raw codes and ids appear only in the event list's tooltips. No threshold value appears
+ * anywhere (FR8.4); measured values are shown (decision 9.1: the fork is private).
  *
  * Collapsing is a view choice only: it changes neither detection, nor delivery, nor the upload (section 5.3).
  */
@@ -109,6 +115,12 @@ const useStyles = makeStyles({
   },
   condition: {
     marginTop: '0.25em',
+  },
+  // A thin rule under the signal's title and description, and between stacked conditions, so the groups are legible.
+  rule: {
+    border: 'none',
+    borderTop: '1px solid #ddd',
+    margin: '0.4em 0',
   },
   toggle: {
     border: 'none',
@@ -280,25 +292,28 @@ function EventList({
 
 function Condition({
   condition,
-  showHeadline,
+  label,
   now,
   origin,
   eventsOpen,
   onToggleEvents,
 }: {
   condition: ConditionTimeline;
-  showHeadline: boolean;
+  /** "stream 2", when the signal group holds more than one series; empty otherwise (`streamLabels`). */
+  label?: string;
   now: number;
   origin: number;
   eventsOpen: boolean;
   onToggleEvents: () => void;
 }) {
   const classes = useStyles();
-  const lines = measurementLines(condition);
+  const lines = measurementLines(condition, origin);
   const measuring = !condition.current.measurement;
   return (
     <div className={classes.condition} data-testid="detect-condition">
-      {showHeadline && <div data-testid="detect-headline">{headline(condition, now)}</div>}
+      <div data-testid="detect-headline">
+        {label ? `${label} | ${headline(condition, now)}` : headline(condition, now)}
+      </div>
       <div data-testid="detect-measurement">
         {lines.map((line, i) => (
           <div key={i} className={measuring ? classes.measuring : undefined}>
@@ -347,6 +362,7 @@ export function DetectPanelView({
     const text = signal.signalId && describe ? describe(signal.signalId) : undefined;
     const open = expanded(view, key, summary, 'signal');
     const conditions = orderedConditions(signal);
+    const labels = streamLabels(signal);
     return (
       <div key={key} className={classes.signal} data-testid="detect-signal">
         <GroupHeader
@@ -359,20 +375,22 @@ export function DetectPanelView({
           testId="detect-signal-header"
         />
         <div className={classes.body}>
-          <div data-testid="detect-signal-summary">{signalSummaryLine(signal, now)}</div>
           {open && (
             <>
-              {text && <div>{text.description}</div>}
-              {conditions.map(condition => (
-                <Condition
-                  key={condition.conditionId}
-                  condition={condition}
-                  showHeadline={conditions.length > 1}
-                  now={now}
-                  origin={origin}
-                  eventsOpen={!!view.eventsOpen[condition.conditionId]}
-                  onToggleEvents={() => onToggleEvents(condition.conditionId)}
-                />
+              {text && <div data-testid="detect-signal-description">{text.description}</div>}
+              <hr className={classes.rule} data-testid="detect-signal-rule" />
+              {conditions.map((condition, i) => (
+                <div key={condition.conditionId}>
+                  {i > 0 && <hr className={classes.rule} data-testid="detect-condition-rule" />}
+                  <Condition
+                    condition={condition}
+                    label={labels[condition.conditionId]}
+                    now={now}
+                    origin={origin}
+                    eventsOpen={!!view.eventsOpen[condition.conditionId]}
+                    onToggleEvents={() => onToggleEvents(condition.conditionId)}
+                  />
+                </div>
               ))}
             </>
           )}
@@ -388,7 +406,7 @@ export function DetectPanelView({
           Detect
         </Typography>
         {timeline.length > 0 && (
-          <span data-testid="detect-open-count">{openCount ? `${openCount} open` : 'none open'}</span>
+          <span data-testid="detect-open-count">{openCount ? `${openCount} open` : 'all clear'}</span>
         )}
       </div>
       {timeline.length === 0 && <div>No Detect events yet.</div>}

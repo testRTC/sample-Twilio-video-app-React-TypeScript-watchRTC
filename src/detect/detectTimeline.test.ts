@@ -22,7 +22,7 @@ import {
   raiseToClearMs,
   relativeTime,
   rowKey,
-  signalSummaryLine,
+  streamLabels,
   summarize,
   TimelineEvent,
 } from './detectTimeline';
@@ -217,12 +217,60 @@ describe('the measurement block (UI file section 5.2)', () => {
     expect(measurementLines(conditionOf(addPayload(measured, sustain(64, 'critical'))))).not.toContain('measuring');
   });
 
-  // Section 11: "A condition that opens and clears with no Q3 payload shows measuring for its whole life and never a
-  // number."
-  it('stays "measuring" for a condition that opens and clears with no Q3 payload, and shows no number', () => {
+  // Message 9aacf201: a condition that opens and clears with no Q3 payload is never graded, and "measuring" is false
+  // once it is over. No Q3 payload can arrive for a cleared condition, so the line is final.
+  it('reads "not graded", never "measuring", for a condition that cleared with no Q3 payload', () => {
     const condition = conditionOf(build([raise(22, 'warning'), sustain(32, 'warning'), clear(40)]));
-    expect(measurementLines(condition)).toEqual(['measuring']);
-    expect(measurementLines(condition).join(' ')).not.toMatch(/[0-9]/);
+    expect(measurementLines(condition, T0)).toEqual(['not graded']);
+    expect(measurementLines(condition, T0).join(' ')).not.toMatch(/[0-9]/);
+  });
+
+  // Message 9aacf201: on a clear the block becomes history. "the last 36 s" is then false, and a bare "need
+  // escalation" reads as an instruction that still stands.
+  it('turns the block into one past-tense line on a clear, anchored to the time it was graded', () => {
+    const measured = build([
+      raise(22, 'critical'),
+      graded(48, 'critical', { impairedShare: 0.86, impairedShareSpanMs: 36000, routingWorthy: true }),
+    ]);
+    expect(measurementLines(conditionOf(measured), T0)).toEqual(['Impaired 86% of the last 36 s']);
+    expect(needsEscalation(conditionOf(measured))).toBe(true);
+    const cleared = conditionOf(addPayload(measured, clear(91)));
+    expect(measurementLines(cleared, T0)).toEqual(['Graded at 00:48 | impaired 86% of 36 s | escalation was needed']);
+    expect(needsEscalation(cleared)).toBe(false);
+  });
+
+  it('says escalation was not needed on a clear whose last grade said no', () => {
+    const cleared = conditionOf(
+      build([
+        raise(22, 'warning'),
+        graded(48, 'warning', {
+          impairedShare: 0.33,
+          impairedShareSpanMs: 43000,
+          routingWorthy: false,
+          episodeCount: 2,
+        }),
+        clear(60),
+      ])
+    );
+    expect(measurementLines(cleared, T0)).toEqual([
+      'Graded at 00:48 | impaired 33% of 43 s | 2 episodes | escalation was not needed',
+    ]);
+  });
+
+  // Message 9aacf201: the Q3 payload of a coinciding close arrives before the clear, so the final grade is the one
+  // shown; a Q3 payload is never dropped because its condition cleared in the same batch.
+  it('takes the grade of a Q3 payload that arrives in the same batch as the clear', () => {
+    const cleared = conditionOf(
+      build([
+        raise(22, 'critical'),
+        graded(48, 'critical', { impairedShare: 0.9, impairedShareSpanMs: 48000, routingWorthy: true }),
+        graded(96, 'warning', { impairedShare: 0.2, impairedShareSpanMs: 48000, routingWorthy: false }),
+        clear(96),
+      ])
+    );
+    expect(measurementLines(cleared, T0)).toEqual([
+      'Graded at 01:36 | impaired 20% of 48 s | escalation was not needed',
+    ]);
   });
 
   // Section 11: "A payload with no direction, no impairedShare and no severityMetrics still renders, with those parts
@@ -573,7 +621,6 @@ describe('group summaries and order (UI file section 5.3)', () => {
       graded(48, 'critical', { impairedShare: 0.9 })
     );
     expect(summarize(after[0])).toEqual(summarize(before[0]));
-    expect(signalSummaryLine(after[0].signals[0], at(60))).toBe(signalSummaryLine(before[0].signals[0], at(60)));
   });
 
   // Section 11: "A signal group with nothing open is collapsed." Also collapsed when the worst band is informational.
@@ -598,7 +645,9 @@ describe('group summaries and order (UI file section 5.3)', () => {
     expect(summarize(timeline[0]).alertingRaises).toBe(2);
   });
 
-  it('orders open conditions by band, then age, and cleared ones last; signal groups by worst band', () => {
+  // Message 9aacf201: the order never depends on the band, so a re-raise or a downgrade never makes the rows jump,
+  // and the reading order agrees with the stream numbering.
+  it('orders open conditions oldest first and cleared ones last; signal groups by worst band', () => {
     const timeline = build([
       raise(10, 'warning', { conditionId: 'a' }),
       raise(12, 'critical', { conditionId: 'b' }),
@@ -607,7 +656,9 @@ describe('group summaries and order (UI file section 5.3)', () => {
       clear(20, { conditionId: 'd' }),
       raise(16, 'critical', { signalId: 'voice.jitter.high', conditionId: 'e' }),
     ]);
-    expect(orderedConditions(timeline[0].signals[0]).map(c => c.conditionId)).toEqual(['b', 'c', 'a', 'd']);
+    expect(orderedConditions(timeline[0].signals[0]).map(c => c.conditionId)).toEqual(['a', 'b', 'c', 'd']);
+    const downgraded = addPayload(timeline, raise(30, 'warning', { conditionId: 'b' }));
+    expect(orderedConditions(downgraded[0].signals[0]).map(c => c.conditionId)).toEqual(['a', 'b', 'c', 'd']);
     const signals = build([
       raise(10, 'warning'),
       raise(12, 'critical', { signalId: 'voice.jitter.high', conditionId: 'j' }),
@@ -615,16 +666,24 @@ describe('group summaries and order (UI file section 5.3)', () => {
     expect(orderedSignals(signals[0]).map(s => s.signalId)).toEqual(['voice.jitter.high', SIGNAL_1_ID]);
   });
 
-  it('summarizes a group of several conditions by band, count and the oldest open time', () => {
-    const timeline = build([raise(10, 'warning'), raise(20, 'critical', { conditionId: 'c-2' })]);
-    expect(signalSummaryLine(timeline[0].signals[0], at(50))).toBe('critical | 2 open | oldest open for 40 s');
-    const allCleared = build([
-      raise(10, 'warning'),
-      raise(20, 'critical', { conditionId: 'c-2' }),
-      clear(30),
-      clear(35, { conditionId: 'c-2' }),
+  // Message 9aacf201: one signal on several inbound streams stacks several conditions under one title, and their
+  // lifetimes can overlap. A number per stream tells them apart; one stream needs none.
+  it('numbers the streams of a signal group by first appearance, and labels nothing when there is one stream', () => {
+    const oneStream = build([raise(10, 'warning'), raise(20, 'critical', { conditionId: 'c-2' })]);
+    expect(streamLabels(oneStream[0].signals[0])).toEqual({});
+    const three = build([
+      raise(10, 'critical', { conditionId: 'a', streamId: 'stream-a' }),
+      raise(12, 'critical', { conditionId: 'b', streamId: 'stream-b' }),
+      raise(14, 'critical', { conditionId: 'c', streamId: 'stream-c' }),
+      clear(30, { conditionId: 'a', streamId: 'stream-a' }),
+      raise(40, 'warning', { conditionId: 'a2', streamId: 'stream-a' }),
     ]);
-    expect(signalSummaryLine(allCleared[0].signals[0], at(50))).toBe('cleared | lasted 15 s');
+    expect(streamLabels(three[0].signals[0])).toEqual({
+      a: 'stream 1',
+      b: 'stream 2',
+      c: 'stream 3',
+      a2: 'stream 1',
+    });
   });
 
   // Section 11: "A group label is Incoming, Outgoing, Network path, This device or This session, and nothing longer."

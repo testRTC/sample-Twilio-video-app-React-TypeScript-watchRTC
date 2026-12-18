@@ -69,6 +69,8 @@ export interface ConditionTimeline {
   conditionId: string;
   signalId?: string;
   direction?: DetectDirection;
+  /** The series this condition belongs to: what tells two conditions of one signal apart (`streamLabels`). */
+  streamId?: string;
   current: ConditionState;
   events: TimelineEvent[];
 }
@@ -196,6 +198,7 @@ export function addPayload(timeline: DetectTimeline, payload: DetectPayload): De
       current: { provisional: false },
       events: [],
     };
+    if (payload.streamId) condition.streamId = payload.streamId;
     signal.conditions.push(condition);
   }
 
@@ -382,15 +385,33 @@ export function summarize(group: DirectionGroup | SignalGroup): GroupSummary {
 export const collapsedByDefault = (summary: GroupSummary) =>
   summary.openCount === 0 || summary.worst === undefined || summary.worst === 'informational';
 
-const rank = (c: ConditionTimeline) => (c.current.severity === undefined ? -1 : SEVERITY_RANK[c.current.severity]);
-
-/** Open conditions first, most severe first, then oldest first; then cleared ones, most recently cleared first. */
+/**
+ * Open conditions first, then cleared ones; within each, oldest raise first. The order never depends on the band, so
+ * a re-raise or a downgrade never makes the rows jump, and the reading order agrees with `streamLabels`' numbering.
+ */
 export function orderedConditions(group: SignalGroup): ConditionTimeline[] {
   return group.conditions.slice().sort((a, b) => {
     if (isOpen(a) !== isOpen(b)) return isOpen(a) ? -1 : 1;
-    if (isOpen(a)) return rank(b) - rank(a) || (a.current.raisedAt || 0) - (b.current.raisedAt || 0);
-    return (b.current.clearedAt || 0) - (a.current.clearedAt || 0);
+    return (a.current.raisedAt || 0) - (b.current.raisedAt || 0);
   });
+}
+
+/**
+ * A short label per condition, so conditions of one signal on different series are told apart: "stream 1", "stream 2",
+ * numbered by first appearance in the group and kept for the session. Empty when the group holds one series or fewer,
+ * where a label would be noise. The raw `streamId` stays in the event row's tooltip.
+ */
+export function streamLabels(group: SignalGroup): { [conditionId: string]: string } {
+  const numbers: { [streamId: string]: number } = {};
+  group.conditions.forEach(c => {
+    if (c.streamId && numbers[c.streamId] === undefined) numbers[c.streamId] = Object.keys(numbers).length + 1;
+  });
+  if (Object.keys(numbers).length < 2) return {};
+  const labels: { [conditionId: string]: string } = {};
+  group.conditions.forEach(c => {
+    if (c.streamId) labels[c.conditionId] = `stream ${numbers[c.streamId]}`;
+  });
+  return labels;
 }
 
 /** Signal groups with open conditions first, most severe first; otherwise in the order they first appeared. */
@@ -414,6 +435,12 @@ export const openConditionCount = (timeline: DetectTimeline) =>
 
 export const seconds = (ms: number) => `${Math.max(0, Math.round(ms / 1000))} s`;
 
+/** A moment on the panel's own clock, to the second: "02:24". The event rows use tenths; a grade time does not. */
+export function clockTime(at: number, origin: number): string {
+  const total = Math.max(0, Math.round((at - origin) / 1000));
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
 /** Section 5.1: "critical | open for 28 s", "cleared | lasted 62 s", "cleared | lasted 62 s | 3 episodes". */
 export function headline(condition: ConditionTimeline, now: number): string {
   const { severity, raisedAt, measurement } = condition.current;
@@ -432,43 +459,51 @@ export function headline(condition: ConditionTimeline, now: number): string {
   return parts.join(' | ');
 }
 
-/** A signal group's line under its title: the single condition's headline, or the worst band, count and age. */
-export function signalSummaryLine(group: SignalGroup, now: number): string {
-  const ordered = orderedConditions(group);
-  if (ordered.length === 1) return headline(ordered[0], now);
-  const summary = summarize(group);
-  if (summary.openCount === 0) return ordered.length ? headline(ordered[0], now) : '';
-  const parts: string[] = [];
-  if (summary.worst) parts.push(summary.worst);
-  parts.push(`${summary.openCount} open`);
-  if (summary.oldestRaisedAt !== undefined) parts.push(`oldest open for ${seconds(now - summary.oldestRaisedAt)}`);
-  return parts.join(' | ');
-}
-
 /**
  * Section 5.2: the measurement block of the newest Q3 payload, or `['measuring']` before the first one (decision
  * 9.12). A value that was not delivered is left out, never shown as zero. The level statistics (`severityMetrics`)
- * are not shown (review of 2026-12-18). Q3's routing verdict is not a line here: see `needsEscalation`.
+ * are not shown (review of 2026-12-18). Q3's routing verdict is not a line here while the condition is open: see
+ * `needsEscalation`.
+ *
+ * On a cleared condition the block becomes history (review of 2026-12-18, message 9aacf201). No Q3 payload can arrive
+ * for a cleared condition (`q3Refresh` serves only a raised or clearing track), so the block is frozen at its last
+ * value for the rest of the session. "the last 36 s" is then false, and a bare "need escalation" reads as an
+ * instruction that still stands. One past-tense line replaces both, anchored to the time it was graded:
+ * "Graded at 02:24 | impaired 86% of 36 s | escalation was needed". A condition that cleared with no Q3 payload at all
+ * reads "not graded", never "measuring".
  */
-export function measurementLines(condition: ConditionTimeline): string[] {
+export function measurementLines(condition: ConditionTimeline, origin?: number): string[] {
   const m = condition.current.measurement;
-  if (!m) return ['measuring'];
-  const lines: string[] = [];
-  if (m.impairedShare !== undefined) {
-    const share = `Impaired ${Math.round(m.impairedShare * 100)}%`;
-    lines.push(m.impairedShareSpanMs !== undefined ? `${share} of the last ${seconds(m.impairedShareSpanMs)}` : share);
+  const open = isOpen(condition);
+  if (!m) return [open ? 'measuring' : 'not graded'];
+  const share =
+    m.impairedShare === undefined
+      ? undefined
+      : `${Math.round(m.impairedShare * 100)}%${
+          m.impairedShareSpanMs === undefined ? '' : ` of ${open ? 'the last ' : ''}${seconds(m.impairedShareSpanMs)}`
+        }`;
+  const episodes = m.episodeCount !== undefined && m.episodeCount > 1 ? `${m.episodeCount} episodes` : undefined;
+  if (open) {
+    const lines: string[] = [];
+    if (share !== undefined) lines.push(`Impaired ${share}`);
+    if (episodes !== undefined) lines.push(episodes);
+    return lines;
   }
-  if (m.episodeCount !== undefined && m.episodeCount > 1) lines.push(`${m.episodeCount} episodes`);
-  return lines;
+  const parts = [origin === undefined ? 'Graded' : `Graded at ${clockTime(m.at, origin)}`];
+  if (share !== undefined) parts.push(`impaired ${share}`);
+  if (episodes !== undefined) parts.push(episodes);
+  if (m.routingWorthy !== undefined) parts.push(`escalation was ${m.routingWorthy ? '' : 'not '}needed`);
+  return [parts.join(' | ')];
 }
 
 /**
- * True when the newest Q3 payload says the condition should be escalated (`routingWorthy`, R-603). The panel shows
- * this as "need escalation", in red. False before the first Q3 payload and when the field was not delivered.
+ * True when the newest Q3 payload says the open condition should be escalated (`routingWorthy`, R-603). The panel
+ * shows this as "need escalation", in red. False before the first Q3 payload, when the field was not delivered, and
+ * once the condition has cleared, where the verdict is past tense inside `measurementLines`.
  */
 export function needsEscalation(condition: ConditionTimeline): boolean {
   const m = condition.current.measurement;
-  return !!m && m.routingWorthy === true;
+  return isOpen(condition) && !!m && m.routingWorthy === true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
