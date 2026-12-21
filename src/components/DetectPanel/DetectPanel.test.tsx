@@ -3,8 +3,7 @@ import { act } from 'react-dom/test-utils';
 import { mount, ReactWrapper } from 'enzyme';
 import watchRTC from '@testrtc/watchrtc-sdk';
 
-import DetectPanel, { DetectAlertPopup, DetectPanelView, MAX_POPUPS } from './DetectPanel';
-import Snackbar from '../Snackbar/Snackbar';
+import DetectPanel, { DetectAlertPopup, DetectPanelView, DetectToast, TOAST_MS } from './DetectPanel';
 import { addPayload, DetectTimeline } from '../../detect/detectTimeline';
 import { DetectPayload } from '../../detect/detectPayload';
 import demoProfile from '../../detect/cyara.demo@1.json';
@@ -122,17 +121,22 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
     expect(byTestId(cleared, 'detect-headline').text()).toBe('cleared | lasted 62 s');
   });
 
-  // Section 5.0, after the clear: the direction group stays open; the signal group collapses to its title; the
-  // condition stays for the session (decision 9.4). Review of 2026-12-18: the direction header no longer reads
-  // "clear"; it shows its label alone. Message 8f8a071f: the count reads "all clear" when nothing is open.
-  it('after the clear, keeps the direction group open and collapses the signal group to its title', () => {
+  // Section 5.0, after the clear: the condition stays for the session (decision 9.4). Review of 2026-12-18: the
+  // direction header no longer reads "clear"; it shows its label alone. Message 8f8a071f: the count reads "all clear"
+  // when nothing is open. Message c94d46b4: nothing collapses on the clear, at either level, so the duration and the
+  // final grade are readable without a click.
+  it('after the clear, keeps both groups open and the cleared condition readable', () => {
     const wrapper = view(build(SECTION_5_4), at(200));
     const direction = byTestId(wrapper, 'detect-direction-header');
     expect(expandedOf(direction)).toBe(true);
     expect(direction.text()).toBe('▾ Incoming');
-    expect(expandedOf(byTestId(wrapper, 'detect-signal-header'))).toBe(false);
+    expect(expandedOf(byTestId(wrapper, 'detect-signal-header'))).toBe(true);
     expect(byTestId(wrapper, 'detect-open-count').text()).toBe('all clear');
-    expect(byTestId(wrapper, 'detect-condition')).toHaveLength(0);
+    expect(byTestId(wrapper, 'detect-condition')).toHaveLength(1);
+    expect(byTestId(wrapper, 'detect-headline').text()).toBe('cleared | lasted 62 s');
+    expect(byTestId(wrapper, 'detect-measurement').text()).toBe(
+      'Graded at 00:48 | impaired 58% of 48 s | escalation was needed'
+    );
   });
 
   // Message 8f8a071f: three states, never merged. Nothing ever seen, something open, everything cleared.
@@ -320,10 +324,10 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
   });
 
   describe('collapsible groups (section 5.3)', () => {
-    // Section 11: "A signal group with nothing open is collapsed."
-    it('collapses a signal group with nothing open, and one whose worst open band is informational', () => {
+    // Message c94d46b4: an informational-only group is the one that collapses. A cleared group stays open.
+    it('collapses an informational group, and keeps a cleared one open', () => {
       const cleared = view(build([event({}), event({ state: 'cleared', eventTimestamp: at(40) })]), at(60));
-      expect(expandedOf(byTestId(cleared, 'detect-signal-header'))).toBe(false);
+      expect(expandedOf(byTestId(cleared, 'detect-signal-header'))).toBe(true);
       expect(byTestId(cleared, 'detect-direction-header').text()).not.toMatch(/clear/);
       const informational = view(build([event({ severity: 'informational' })]));
       expect(expandedOf(byTestId(informational, 'detect-direction-header'))).toBe(false);
@@ -530,7 +534,7 @@ describe('the Detect panel (RTC-5740, UI file sections 5 and 6)', () => {
 // Review of 2026-12-18: a popup (the app's Snackbar) for each new problem at warning or critical.
 describe('the degradation popup', () => {
   const sdk = (watchRTC as unknown) as { subscribe: jest.Mock; detect: { describe: jest.Mock } };
-  const popupOf = (wrapper: ReactWrapper) => wrapper.find(Snackbar);
+  const popupOf = (wrapper: ReactWrapper) => wrapper.find(DetectToast);
   const start = () => {
     sdk.subscribe.mockReset();
     sdk.detect.describe.mockImplementation(describeText);
@@ -554,25 +558,48 @@ describe('the degradation popup', () => {
       headline: 'test loss title:',
       message: 'Your network connection is affected. Check your network.',
       variant: 'warning',
-      open: true,
     });
     wrapper.unmount();
   });
 
-  it('turns red and says it got worse on an escalation, and is not reopened by a sustain or a Q3 close', () => {
+  it('turns red and says it got worse on an escalation, and is not reopened by a sustain', () => {
     const { wrapper, deliver } = start();
     deliver(event({}));
     deliver(event({ severity: 'critical', eventTimestamp: at(28) }));
     expect(popupOf(wrapper).props()).toMatchObject({
-      message: 'The audio you hear has got worse and is now badly affected. Check your network.',
+      message: 'Incoming audio has got worse and is now badly affected. Check your network.',
       variant: 'error',
     });
     deliver(sustain(32));
-    deliver(graded(48, { routingWorthy: true }));
     expect(popupOf(wrapper).props()).toMatchObject({
-      message: 'The audio you hear has got worse and is now badly affected. Check your network.',
-      open: true,
+      message: 'Incoming audio has got worse and is now badly affected. Check your network.',
     });
+    wrapper.unmount();
+  });
+
+  // Message b8ead2d9: a downgrade and the Q3 escalation verdict each put a card up of their own.
+  it('puts a fresh card up when the band falls back, saying it got better', () => {
+    const { wrapper, deliver } = start();
+    deliver(event({ severity: 'critical' }));
+    deliver(event({ severity: 'warning', eventTimestamp: at(64) }));
+    expect(popupOf(wrapper).props()).toMatchObject({
+      message: 'Incoming audio has got better and is now affected. Check your network.',
+      variant: 'warning',
+    });
+    expect(popupOf(wrapper)).toHaveLength(1);
+    wrapper.unmount();
+  });
+
+  it('puts a card up when the Q3 escalation verdict turns yes, once only', () => {
+    const { wrapper, deliver } = start();
+    deliver(event({ severity: 'critical' }));
+    deliver(graded(48, { routingWorthy: true, routingSeverity: 'critical' }));
+    expect(popupOf(wrapper).props()).toMatchObject({
+      message: 'Incoming audio is badly affected. This call now needs escalation. Check your network.',
+      variant: 'error',
+    });
+    deliver(graded(96, { routingWorthy: true, eventTimestamp: at(96) }));
+    expect(popupOf(wrapper)).toHaveLength(1);
     wrapper.unmount();
   });
 
@@ -591,9 +618,8 @@ describe('the degradation popup', () => {
     expect(popupOf(wrapper)).toHaveLength(0);
     deliver(event({ conditionId: 'c-2', streamId: 'stream-2', severity: 'critical', eventTimestamp: at(40) }));
     expect(popupOf(wrapper).props()).toMatchObject({
-      open: true,
       variant: 'error',
-      message: 'The audio you hear is badly affected. Check your network.',
+      message: 'Incoming audio is badly affected. Check your network.',
     });
     wrapper.unmount();
   });
@@ -601,30 +627,160 @@ describe('the degradation popup', () => {
   it('adds the measured level when the Q3 payload arrives, and follows a downgrade while open', () => {
     const { wrapper, deliver } = start();
     deliver(event({ severity: 'critical' }));
-    expect(popupOf(wrapper).prop('message')).toBe('The audio you hear is badly affected. Check your network.');
+    expect(popupOf(wrapper).prop('message')).toBe('Incoming audio is badly affected. Check your network.');
     deliver(graded(48, { severityMetrics: { pooled: 0.12, p90: 0.2 } }));
     expect(popupOf(wrapper).props()).toMatchObject({
-      message: 'The audio you hear is badly affected (12% of audio packets lost). Check your network.',
+      message: 'Incoming audio is badly affected (12% of audio packets lost). Check your network.',
       variant: 'error',
-      open: true,
     });
     deliver(event({ severity: 'warning', window: 'W2', question: 'Q2', eventTimestamp: at(64) }));
     expect(popupOf(wrapper).props()).toMatchObject({
-      message: 'The audio you hear is affected (12% of audio packets lost). Check your network.',
+      message: 'Incoming audio has got better and is now affected (12% of audio packets lost). Check your network.',
       variant: 'warning',
-      open: true,
     });
     wrapper.unmount();
   });
 
-  it('closes by itself when its condition clears', () => {
+  it('closes by itself when its condition clears, leaving the recovery card in its place', () => {
     const { wrapper, deliver } = start();
     deliver(event({ severity: 'critical' }));
-    expect(popupOf(wrapper).prop('open')).toBe(true);
+    expect(popupOf(wrapper)).toHaveLength(1);
     deliver(event({ state: 'cleared', eventTimestamp: at(60) }));
-    expect(popupOf(wrapper)).toHaveLength(0);
-    expect(byTestId(wrapper, 'detect-popups')).toHaveLength(0);
+    expect(popupOf(wrapper).map(p => p.prop('message'))).toEqual(['Incoming audio is back to normal.']);
+    expect(wrapper.find(DetectAlertPopup)).toHaveLength(0);
     wrapper.unmount();
+  });
+
+  // Message 0e223938: one timer rule for every toast, a lapse bar, and cards that cannot cover one another.
+  describe('the toast itself', () => {
+    it('hides a problem toast after the timer, even while its condition is still open', () => {
+      jest.useFakeTimers();
+      try {
+        const { wrapper, deliver } = start();
+        deliver(event({ severity: 'critical' }));
+        expect(popupOf(wrapper)).toHaveLength(1);
+        act(() => {
+          jest.advanceTimersByTime(TOAST_MS);
+        });
+        wrapper.update();
+        expect(byTestId(wrapper, 'detect-popups')).toHaveLength(0);
+        // The condition is untouched: the toast went, the panel keeps it.
+        expect(byTestId(wrapper, 'detect-condition').length).toBeGreaterThan(0);
+        wrapper.unmount();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('still shows the recovery for a problem that outlived its toast', () => {
+      jest.useFakeTimers();
+      try {
+        const { wrapper, deliver } = start();
+        deliver(event({ severity: 'critical' }));
+        act(() => {
+          jest.advanceTimersByTime(TOAST_MS);
+        });
+        wrapper.update();
+        expect(byTestId(wrapper, 'detect-popups')).toHaveLength(0);
+        deliver(event({ state: 'cleared', eventTimestamp: at(60) }));
+        expect(popupOf(wrapper).map(p => [p.prop('variant'), p.prop('message')])).toEqual([
+          ['success', 'Incoming audio is back to normal.'],
+        ]);
+        wrapper.unmount();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('gives each toast its own card and its own lapse bar, so none can cover another', () => {
+      const { wrapper, deliver } = start();
+      deliver(event({ severity: 'critical' }));
+      deliver(event({ signalId: 'voice.rtt.high', direction: 'path', conditionId: 'c-rtt', streamId: undefined }));
+      expect(byTestId(wrapper, 'detect-toast')).toHaveLength(2);
+      expect(byTestId(wrapper, 'detect-toast-bar')).toHaveLength(2);
+      expect(byTestId(wrapper, 'detect-toast').map(t => t.prop('data-variant'))).toEqual(['warning', 'error']);
+      wrapper.unmount();
+    });
+  });
+
+  // Message 487b7b29: a clear that ends a problem the viewer was told about says so, then goes by itself.
+  describe('the recovery card', () => {
+    it('appears on the clear as a green card, and hides itself after the timer', () => {
+      jest.useFakeTimers();
+      try {
+        const { wrapper, deliver } = start();
+        deliver(event({ severity: 'critical' }));
+        deliver(event({ state: 'cleared', eventTimestamp: at(60) }));
+        expect(popupOf(wrapper).props()).toMatchObject({
+          headline: 'test loss title:',
+          message: 'Incoming audio is back to normal.',
+        });
+        expect(popupOf(wrapper).prop('variant')).toBe('success');
+        act(() => {
+          jest.advanceTimersByTime(TOAST_MS);
+        });
+        wrapper.update();
+        expect(byTestId(wrapper, 'detect-popups')).toHaveLength(0);
+        wrapper.unmount();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not restart its timer when a later payload re-renders the stack', () => {
+      jest.useFakeTimers();
+      try {
+        const { wrapper, deliver } = start();
+        deliver(event({ severity: 'critical' }));
+        deliver(event({ state: 'cleared', eventTimestamp: at(60) }));
+        act(() => {
+          jest.advanceTimersByTime(TOAST_MS - 1000);
+        });
+        deliver(event({ conditionId: 'c-other', streamId: 's-other', eventTimestamp: at(61) }));
+        act(() => {
+          jest.advanceTimersByTime(1000);
+        });
+        wrapper.update();
+        expect(popupOf(wrapper).map(p => p.prop('message'))).toEqual([
+          'Incoming audio is affected. Check your network.',
+        ]);
+        wrapper.unmount();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('shows no card when the stream went away, and none for a problem never announced', () => {
+      const ended = start();
+      ended.deliver(event({ severity: 'critical' }));
+      ended.deliver(event({ state: 'cleared', eventTimestamp: at(60), clearCause: 'observation_ended' }));
+      expect(byTestId(ended.wrapper, 'detect-popups')).toHaveLength(0);
+      ended.wrapper.unmount();
+      const quiet = start();
+      quiet.deliver(event({ severity: 'informational' }));
+      quiet.deliver(event({ state: 'cleared', severity: 'informational', eventTimestamp: at(60) }));
+      expect(byTestId(quiet.wrapper, 'detect-popups')).toHaveLength(0);
+      quiet.wrapper.unmount();
+    });
+
+    // Message b8ead2d9: closing a card dismisses that card, not the news that the problem ended.
+    it('still shows the card for a problem whose popup the viewer closed', () => {
+      const { wrapper, deliver } = start();
+      deliver(event({ severity: 'critical' }));
+      act(() => {
+        wrapper
+          .find('button[aria-label="close"]')
+          .hostNodes()
+          .first()
+          .simulate('click');
+      });
+      wrapper.update();
+      deliver(event({ state: 'cleared', eventTimestamp: at(60) }));
+      expect(popupOf(wrapper).map(p => [p.prop('variant'), p.prop('message')])).toEqual([
+        ['success', 'Incoming audio is back to normal.'],
+      ]);
+      wrapper.unmount();
+    });
   });
 
   // Review of 2026-12-18: popups stack, one per open problem, newest on top.
@@ -638,9 +794,9 @@ describe('the degradation popup', () => {
       deliver(event({ severity: 'critical' }));
       deliver(rtt());
       expect(byTestId(wrapper, 'detect-popups')).toHaveLength(1);
-      expect(popupOf(wrapper).map(p => [p.prop('headline'), p.prop('variant'), p.prop('open')])).toEqual([
-        ['test rtt title:', 'warning', true],
-        ['test loss title:', 'error', true],
+      expect(popupOf(wrapper).map(p => [p.prop('headline'), p.prop('variant')])).toEqual([
+        ['test rtt title:', 'warning'],
+        ['test loss title:', 'error'],
       ]);
       wrapper.unmount();
     });
@@ -661,12 +817,18 @@ describe('the degradation popup', () => {
       wrapper.unmount();
     });
 
-    it('closes only the popup whose problem cleared', () => {
+    // Message 487b7b29: the cleared problem's card goes and its recovery card takes the top of the stack; the other
+    // problem's card is untouched.
+    it('closes only the popup whose problem cleared, and puts its recovery card above the rest', () => {
       const { wrapper, deliver } = start();
       deliver(event({ severity: 'critical' }));
       deliver(rtt());
       deliver(event({ state: 'cleared', eventTimestamp: at(60) }));
-      expect(popupOf(wrapper).map(p => p.prop('headline'))).toEqual(['test rtt title:']);
+      expect(wrapper.find(DetectAlertPopup).map(p => p.prop('alert')!.conditionId)).toEqual(['c-rtt']);
+      expect(popupOf(wrapper).map(p => [p.prop('headline'), p.prop('message')])).toEqual([
+        ['test loss title:', 'Incoming audio is back to normal.'],
+        ['test rtt title:', 'Your network connection is affected. Check your network.'],
+      ]);
       wrapper.unmount();
     });
 
@@ -676,18 +838,20 @@ describe('the degradation popup', () => {
       deliver(rtt());
       deliver(event({ severity: 'critical', eventTimestamp: at(28) }));
       expect(messages(wrapper)).toEqual([
-        'The audio you hear has got worse and is now badly affected. Check your network.',
+        'Incoming audio has got worse and is now badly affected. Check your network.',
         'Your network connection is affected. Check your network.',
       ]);
       wrapper.unmount();
     });
 
-    it(`shows at most ${MAX_POPUPS}, the newest, and an older one again once a newer one closes`, () => {
+    // Message c94d46b4: every open problem has a card, newest on top, and a card goes only on its clear or its close.
+    // The earlier cap of four could leave an open problem with no card at all.
+    it('shows one card per open problem, newest first, and drops a card only when its problem clears', () => {
       const { wrapper, deliver } = start();
       const ids = ['c-1', 'c-2', 'c-3', 'c-4', 'c-5'];
       ids.forEach((conditionId, i) => deliver(event({ conditionId, streamId: `s-${i}`, eventTimestamp: at(20 + i) })));
       const shownKeys = () => wrapper.find(DetectAlertPopup).map(p => p.prop('alert')!.conditionId);
-      expect(shownKeys()).toEqual(['c-5', 'c-4', 'c-3', 'c-2']);
+      expect(shownKeys()).toEqual(['c-5', 'c-4', 'c-3', 'c-2', 'c-1']);
       deliver(event({ state: 'cleared', conditionId: 'c-5', streamId: 's-4', eventTimestamp: at(60) }));
       expect(shownKeys()).toEqual(['c-4', 'c-3', 'c-2', 'c-1']);
       wrapper.unmount();
@@ -698,11 +862,11 @@ describe('the degradation popup', () => {
     const alert = { conditionId: 'c-9', severity: 'warning' as const, provisional: false, eventTimestamp: at(1) };
     const close = jest.fn();
     const named = mount(
-      <DetectAlertPopup alert={{ ...alert, signalId: 'test.sig' }} open describe={() => undefined} onClose={close} />
+      <DetectAlertPopup alert={{ ...alert, signalId: 'test.sig' }} describe={() => undefined} onClose={close} />
     );
-    expect(named.find(Snackbar).prop('headline')).toBe('test.sig:');
-    const bare = mount(<DetectAlertPopup alert={alert} open onClose={close} />);
-    expect(bare.find(Snackbar).prop('headline')).toBe('unknown signal:');
-    expect(mount(<DetectAlertPopup open={false} onClose={close} />).find(Snackbar)).toHaveLength(0);
+    expect(named.find(DetectToast).prop('headline')).toBe('test.sig:');
+    const bare = mount(<DetectAlertPopup alert={alert} onClose={close} />);
+    expect(bare.find(DetectToast).prop('headline')).toBe('unknown signal:');
+    expect(mount(<DetectAlertPopup onClose={close} />).find(DetectToast)).toHaveLength(0);
   });
 });

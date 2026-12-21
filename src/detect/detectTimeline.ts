@@ -239,25 +239,54 @@ export interface DetectAlert {
   signalId?: string;
   direction?: DetectDirection;
   severity: DetectSeverity;
-  /** The band before an escalation of a condition that was already open; undefined for a new problem. */
+  /** The band before a band change of a condition that was already open; undefined for a new problem. */
   previousSeverity?: DetectSeverity;
+  /** True when the toast is the Q3 escalation verdict turning yes, not a raise (message b8ead2d9). */
+  escalation?: boolean;
   provisional: boolean;
   eventTimestamp: number;
 }
 
 /**
- * Whether `payload`, arriving on `timeline` (the timeline before it), is a new problem worth a popup: a raise at
- * warning or critical that opens a condition, or that moves an open condition to a worse band. These are the raises
- * the panel counts to open a group, less a re-raise at the same or a lower band. A sustain, a Q3 refresh, a clear and
- * a config_error never are.
+ * Whether `payload`, arriving on `timeline` (the timeline before it), is worth a toast. Three cases, widened on
+ * 2026-12-18 (message b8ead2d9):
+ *
+ * - a raise at warning or critical that opens a condition;
+ * - a re-raise that moves an open condition to a *different* band, up or down. A downgrade used to change the open
+ *   toast's wording in place and nothing more, so a viewer whose toast had run out never heard that the problem had
+ *   eased. Both directions now put a toast up.
+ * - a Q3 refresh whose escalation verdict turns yes (`routingWorthy`), on an open condition whose last Q3 did not say
+ *   yes. Only the turn, never a repeat: the verdict is re-stated at every W3 block, and a toast at each one would be
+ *   the sustain spam the panel exists to avoid.
+ *
+ * A re-raise at the same band, a Q2 sustain, a Q3 that repeats or withdraws its yes, a clear and a config_error are
+ * never toasts. A clear is handled by `recoveryOf` instead.
  */
 export function alertOf(timeline: DetectTimeline, payload: DetectPayload): DetectAlert | undefined {
-  const severity = payload.severity;
-  if (payload.state !== 'raised' || (severity !== 'warning' && severity !== 'critical')) return undefined;
   const conditionId = payload.conditionId || `${payload.state}@${payload.eventTimestamp}`;
   const existing = findCondition(timeline, conditionId);
-  const before = existing && isOpen(existing.condition) ? existing.condition.current.severity : undefined;
-  if (before !== undefined && SEVERITY_RANK[before] >= SEVERITY_RANK[severity]) return undefined;
+  const open = existing && isOpen(existing.condition) ? existing.condition : undefined;
+  const before = open ? open.current.severity : undefined;
+
+  if (payload.state === 'refresh') {
+    if (payload.question !== 'Q3' || payload.routingWorthy !== true || !open) return undefined;
+    const last = open.current.measurement;
+    if (last && last.routingWorthy === true) return undefined;
+    const alert: DetectAlert = {
+      conditionId,
+      severity: payload.routingSeverity || before || 'warning',
+      escalation: true,
+      provisional: payload.provisional === true,
+      eventTimestamp: payload.eventTimestamp,
+    };
+    if (payload.signalId) alert.signalId = payload.signalId;
+    if (payload.direction) alert.direction = payload.direction;
+    return alert;
+  }
+
+  const severity = payload.severity;
+  if (payload.state !== 'raised' || (severity !== 'warning' && severity !== 'critical')) return undefined;
+  if (before !== undefined && before === severity) return undefined;
   const alert: DetectAlert = {
     conditionId,
     severity,
@@ -272,8 +301,8 @@ export function alertOf(timeline: DetectTimeline, payload: DetectPayload): Detec
 
 /** Who or what the problem affects, as the subject of the popup's sentence. */
 const POPUP_SUBJECTS: { [direction in DetectDirection]: string } = {
-  inbound: 'The audio you hear',
-  outbound: 'The audio others hear from you',
+  inbound: 'Incoming audio',
+  outbound: 'Outgoing audio',
   path: 'Your network connection',
   device: 'This device',
   session: 'This call',
@@ -286,11 +315,11 @@ const percent = (fraction: number) => {
 
 /**
  * How the popup words a signal's measured level (`severityMetrics.pooled` of the newest Q3 payload), so the reader can
- * see how bad it is. Only for signals whose unit the SDK source states (review of 2026-12-18): the eMOS value is a MOS
- * score, loss is a fraction of packets, round-trip delay is in ms. Any other signal gets no number.
+ * see how bad it is. Only for signals whose unit the SDK source states and whose number means something to a viewer
+ * (review of 2026-12-18): loss is a fraction of packets, round-trip delay is in ms. The eMOS score is left out, because
+ * a MOS number tells a viewer nothing (review of 2026-12-18). Any other signal gets no number.
  */
 const POPUP_LEVELS: { [signalId: string]: (pooled: number) => string } = {
-  'voice.quality.emos': v => `estimated MOS ${v.toFixed(1)} out of 5`,
   'voice.loss.inbound': v => `${percent(v)} of audio packets lost`,
   'voice.loss.outbound': v => `${percent(v)} of audio packets lost`,
   'voice.rtt.high': v => `round-trip delay ${Math.round(v)} ms`,
@@ -316,20 +345,25 @@ export function popupSeverity(alert: DetectAlert, timeline: DetectTimeline): Det
 
 /**
  * The popup's message under the signal title, as plain sentences (review of 2026-12-18), for example "The audio you
- * hear is badly affected (estimated MOS 2.4 out of 5). Check your network." The measured detail is shown only when
- * known; "has got worse" only while the condition stays at the band it escalated to.
+ * hear is badly affected (12% of audio packets lost). Check your network." The measured detail is shown only when
+ * known; "has got worse" and "has got better" only while the condition stays at the band it changed to.
+ *
+ * The escalation toast (message b8ead2d9) says the band as the others do and then adds one sentence of its own, so a
+ * viewer who sees it knows the call now needs to move, not just that it is bad.
  */
 export function alertMessage(alert: DetectAlert, timeline: DetectTimeline = []): string {
   const found = findCondition(timeline, alert.conditionId);
   const severity = popupSeverity(alert, timeline);
   const subject = alert.direction ? POPUP_SUBJECTS[alert.direction] : 'This call';
   const how = severity === 'critical' ? 'badly affected' : severity === 'warning' ? 'affected' : 'slightly affected';
-  const worse = alert.previousSeverity !== undefined && severity === alert.severity;
+  const changed = alert.previousSeverity !== undefined && severity === alert.severity;
+  const worse = changed && SEVERITY_RANK[severity] > SEVERITY_RANK[alert.previousSeverity as DetectSeverity];
+  const better = changed && !worse;
   const level = popupLevel(found && found.condition);
   const provisional = found && isOpen(found.condition) ? found.condition.current.provisional : alert.provisional;
-  const sentences = [
-    `${subject} ${worse ? `has got worse and is now ${how}` : `is ${how}`}${level ? ` (${level})` : ''}.`,
-  ];
+  const moved = worse ? 'has got worse and is now ' : better ? 'has got better and is now ' : 'is ';
+  const sentences = [`${subject} ${moved}${how}${level ? ` (${level})` : ''}.`];
+  if (alert.escalation) sentences.push('This call now needs escalation.');
   if (provisional) sentences.push('This is not confirmed yet.');
   sentences.push(alert.direction === 'device' ? 'Check your device.' : 'Check your network.');
   return sentences.join(' ');
@@ -339,6 +373,51 @@ export function alertMessage(alert: DetectAlert, timeline: DetectTimeline = []):
 export function alertStillOpen(timeline: DetectTimeline, alert: DetectAlert): boolean {
   const found = findCondition(timeline, alert.conditionId);
   return !!found && isOpen(found.condition);
+}
+
+/** A problem that has ended, as `recoveryOf` found it: the card that says so (message 487b7b29). */
+export interface DetectRecovery {
+  conditionId: string;
+  signalId?: string;
+  direction?: DetectDirection;
+  eventTimestamp: number;
+}
+
+/**
+ * Whether `payload` ends a problem the viewer was told about, and so deserves a recovery card (message 487b7b29).
+ *
+ * `announced` records which conditions got a toast and whether the viewer still wants to hear about them: true once a
+ * toast was shown, false once the viewer closed it, absent when the condition was never announced. It cannot be read
+ * off the toasts on screen, because every toast now hides after a few seconds (message 0e223938), so a problem still
+ * open after that has no toast and would otherwise lose its recovery.
+ *
+ * Three conditions, and each leaves something out on purpose:
+ * - the payload is a clear. A downgrade is not a recovery; the problem is still there.
+ * - the condition was announced at warning or critical. A problem that never got a toast was never announced, so
+ *   "back to normal" would answer a question the viewer was never asked.
+ * - `clearCause` is not `observation_ended`. That clear means the stream went away and did not come back, usually
+ *   because the participant left (R-365). Nothing improved, so "back to normal" would be false on screen.
+ *
+ * Widened on 2026-12-18 (message b8ead2d9): a toast the viewer closed no longer suppresses the recovery. Closing a
+ * toast dismisses that one card, and the viewer still wants to know the problem ended.
+ */
+export function recoveryOf(
+  announced: { [conditionId: string]: boolean },
+  payload: DetectPayload
+): DetectRecovery | undefined {
+  if (payload.state !== 'cleared' || payload.clearCause === 'observation_ended') return undefined;
+  const conditionId = payload.conditionId || `${payload.state}@${payload.eventTimestamp}`;
+  if (announced[conditionId] !== true) return undefined;
+  const recovery: DetectRecovery = { conditionId, eventTimestamp: payload.eventTimestamp };
+  if (payload.signalId) recovery.signalId = payload.signalId;
+  if (payload.direction) recovery.direction = payload.direction;
+  return recovery;
+}
+
+/** The recovery card's sentence, with the same subject its problem card used. */
+export function recoveryMessage(recovery: DetectRecovery): string {
+  const subject = recovery.direction ? POPUP_SUBJECTS[recovery.direction] : 'This call';
+  return `${subject} is back to normal.`;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -381,9 +460,15 @@ export function summarize(group: DirectionGroup | SignalGroup): GroupSummary {
   return summary;
 }
 
-/** Section 5.3: collapsed by default when nothing is open, or when the worst open band is informational. */
-export const collapsedByDefault = (summary: GroupSummary) =>
-  summary.openCount === 0 || summary.worst === undefined || summary.worst === 'informational';
+/**
+ * Section 5.3, amended 2026-12-18 (message c94d46b4): a group is collapsed only until a raise at warning or critical
+ * arrives in it. It then stays open, the clear included, so the cleared condition can be read without a click
+ * (decision 9.4). A group that has only ever held informational conditions stays collapsed.
+ *
+ * The clear is the moment a viewer most wants to read: it carries the duration and the final grade. Collapsing then
+ * hides exactly that.
+ */
+export const collapsedByDefault = (summary: GroupSummary) => summary.alertingRaises === 0;
 
 /**
  * Open conditions first, then cleared ones; within each, oldest raise first. The order never depends on the band, so

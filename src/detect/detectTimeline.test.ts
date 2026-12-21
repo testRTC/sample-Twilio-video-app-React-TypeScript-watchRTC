@@ -20,6 +20,8 @@ import {
   popupLevel,
   popupSeverity,
   raiseToClearMs,
+  recoveryMessage,
+  recoveryOf,
   relativeTime,
   rowKey,
   streamLabels,
@@ -623,16 +625,19 @@ describe('group summaries and order (UI file section 5.3)', () => {
     expect(summarize(after[0])).toEqual(summarize(before[0]));
   });
 
-  // Section 11: "A signal group with nothing open is collapsed." Also collapsed when the worst band is informational.
-  it('is collapsed by default with nothing open or the worst band informational, and expanded otherwise', () => {
-    const cleared = build([raise(22, 'critical'), clear(40)]);
+  // Message c94d46b4: a group opens on a raise at warning or critical and stays open through the clear, so the
+  // cleared condition can be read without a click. Only an informational-only group stays collapsed.
+  it('is collapsed only until a raise at warning or critical arrives, and stays open through the clear', () => {
+    const nothing = build([]);
     const informational = build([raise(22, 'informational')]);
     const warning = build([raise(22, 'warning')]);
-    expect([cleared, informational, warning].map(t => collapsedByDefault(summarize(t[0])))).toEqual([
-      true,
+    const cleared = build([raise(22, 'critical'), clear(40)]);
+    expect([informational, warning, cleared].map(t => collapsedByDefault(summarize(t[0])))).toEqual([
       true,
       false,
+      false,
     ]);
+    expect(nothing).toEqual([]);
   });
 
   it('counts each raise or re-raise at warning or critical, which opens the group', () => {
@@ -714,22 +719,39 @@ describe('the degradation popup rule (alertOf)', () => {
     expect(alertOf([], raise(22, undefined))).toBeUndefined();
   });
 
-  it('fires for an escalation of an open condition to a worse band, and not for the same or a lower band', () => {
+  it('fires for a band change of an open condition either way, and not for the same band (message b8ead2d9)', () => {
     const warning = build([raise(22, 'warning')]);
     expect(alertOf(warning, raise(28, 'critical'))).toMatchObject({
       severity: 'critical',
       previousSeverity: 'warning',
     });
     expect(alertOf(warning, raise(28, 'warning'))).toBeUndefined();
-    expect(alertOf(build([raise(22, 'critical')]), raise(64, 'warning'))).toBeUndefined();
+    expect(alertOf(build([raise(22, 'critical')]), raise(64, 'warning'))).toMatchObject({
+      severity: 'warning',
+      previousSeverity: 'critical',
+    });
     const informational = build([raise(22, 'informational')]);
     expect(alertOf(informational, raise(28, 'warning'))).toMatchObject({ previousSeverity: 'informational' });
   });
 
-  it('never fires for a sustain, a Q3 refresh, a clear or a config_error', () => {
+  it('fires once when the Q3 escalation verdict turns yes, and never again (message b8ead2d9)', () => {
+    const open = build([raise(22, 'warning')]);
+    const turn = alertOf(open, graded(48, 'warning', { routingWorthy: true, routingSeverity: 'critical' }));
+    expect(turn).toMatchObject({ severity: 'critical', escalation: true, eventTimestamp: at(48) });
+    expect(turn).not.toHaveProperty('previousSeverity');
+    // The same yes at the next W3 block says nothing new.
+    const already = build([raise(22, 'warning'), graded(48, 'warning', { routingWorthy: true })]);
+    expect(alertOf(already, graded(96, 'warning', { routingWorthy: true }))).toBeUndefined();
+    // A no, and a yes on a condition that has already cleared, are not toasts either.
+    expect(alertOf(open, graded(48, 'warning', { routingWorthy: false }))).toBeUndefined();
+    const cleared = build([raise(22, 'warning'), clear(60)]);
+    expect(alertOf(cleared, graded(96, 'warning', { routingWorthy: true }))).toBeUndefined();
+  });
+
+  it('never fires for a sustain, a plain Q3 refresh, a clear or a config_error', () => {
     const open = build([raise(22, 'warning')]);
     expect(alertOf(open, sustain(32, 'critical'))).toBeUndefined();
-    expect(alertOf(open, graded(48, 'critical', { routingWorthy: true }))).toBeUndefined();
+    expect(alertOf(open, graded(48, 'critical'))).toBeUndefined();
     expect(alertOf(open, clear(60))).toBeUndefined();
     expect(alertOf(open, payload({ state: 'config_error', severity: 'critical' }))).toBeUndefined();
   });
@@ -765,9 +787,9 @@ describe('the degradation popup rule (alertOf)', () => {
     };
 
     it('says who is affected, how badly, and what to check', () => {
-      expect(messageFor([], raise(22, 'warning'))).toBe('The audio you hear is affected. Check your network.');
+      expect(messageFor([], raise(22, 'warning'))).toBe('Incoming audio is affected. Check your network.');
       expect(messageFor([], raise(22, 'critical', { direction: 'outbound' }))).toBe(
-        'The audio others hear from you is badly affected. Check your network.'
+        'Outgoing audio is badly affected. Check your network.'
       );
       expect(messageFor([], raise(22, 'warning', { direction: 'path' }))).toBe(
         'Your network connection is affected. Check your network.'
@@ -785,54 +807,46 @@ describe('the degradation popup rule (alertOf)', () => {
 
     it('says it has got worse on an escalation, until the band changes again', () => {
       expect(messageFor([raise(22, 'warning')], raise(28, 'critical'))).toBe(
-        'The audio you hear has got worse and is now badly affected. Check your network.'
+        'Incoming audio has got worse and is now badly affected. Check your network.'
       );
       expect(messageFor([raise(22, 'warning')], raise(28, 'critical'), [raise(64, 'warning')])).toBe(
-        'The audio you hear is affected. Check your network.'
+        'Incoming audio is affected. Check your network.'
       );
       expect(messageFor([raise(22, 'informational')], raise(28, 'warning'), [raise(64, 'informational')])).toBe(
-        'The audio you hear is slightly affected. Check your network.'
+        'Incoming audio is slightly affected. Check your network.'
       );
     });
 
     it('says when the problem is not confirmed yet, and drops it once confirmed', () => {
       const provisional = raise(22, 'warning', { provisional: true });
       expect(messageFor([], provisional)).toBe(
-        'The audio you hear is affected. This is not confirmed yet. Check your network.'
+        'Incoming audio is affected. This is not confirmed yet. Check your network.'
       );
       expect(messageFor([], provisional, [sustain(32, 'warning')])).toBe(
-        'The audio you hear is affected. Check your network.'
+        'Incoming audio is affected. Check your network.'
       );
       const alert = alertOf([], provisional)!;
-      expect(alertMessage(alert)).toBe(
-        'The audio you hear is affected. This is not confirmed yet. Check your network.'
-      );
+      expect(alertMessage(alert)).toBe('Incoming audio is affected. This is not confirmed yet. Check your network.');
     });
 
     it('adds the measured level once a Q3 payload carries it, worded per signal', () => {
-      const emos = { signalId: 'voice.quality.emos' };
-      expect(
-        messageFor([], raise(22, 'critical', emos), [
-          graded(48, 'critical', { ...emos, severityMetrics: { pooled: 2.43 } }),
-        ])
-      ).toBe('The audio you hear is badly affected (estimated MOS 2.4 out of 5). Check your network.');
       const loss = { signalId: 'voice.loss.outbound', direction: 'outbound' as const };
       expect(
         messageFor([], raise(22, 'warning', loss), [
           graded(48, 'warning', { ...loss, severityMetrics: { pooled: 0.042 } }),
         ])
-      ).toBe('The audio others hear from you is affected (4.2% of audio packets lost). Check your network.');
+      ).toBe('Outgoing audio is affected (4.2% of audio packets lost). Check your network.');
       expect(
         messageFor([], raise(22, 'critical', loss), [
           graded(48, 'critical', { ...loss, severityMetrics: { pooled: 0.256 } }),
         ])
-      ).toBe('The audio others hear from you is badly affected (26% of audio packets lost). Check your network.');
+      ).toBe('Outgoing audio is badly affected (26% of audio packets lost). Check your network.');
       const inLoss = { signalId: 'voice.loss.inbound' };
       expect(
         messageFor([], raise(22, 'warning', inLoss), [
           graded(48, 'warning', { ...inLoss, severityMetrics: { pooled: 0.05 } }),
         ])
-      ).toBe('The audio you hear is affected (5% of audio packets lost). Check your network.');
+      ).toBe('Incoming audio is affected (5% of audio packets lost). Check your network.');
       const rtt = { signalId: 'voice.rtt.high', direction: 'path' as const };
       expect(
         messageFor([], raise(22, 'warning', rtt), [
@@ -841,20 +855,26 @@ describe('the degradation popup rule (alertOf)', () => {
       ).toBe('Your network connection is affected (round-trip delay 413 ms). Check your network.');
     });
 
-    it('leaves the level out before the first Q3, for a signal with no wording, and for a missing value', () => {
+    it('leaves the level out before the first Q3, for eMOS, for a signal with no wording, and for a missing value', () => {
       const emos = { signalId: 'voice.quality.emos' };
       expect(messageFor([], raise(22, 'critical', emos), [sustain(32, 'critical', emos)])).toBe(
-        'The audio you hear is badly affected. Check your network.'
+        'Incoming audio is badly affected. Check your network.'
       );
+      // The eMOS score carries no wording, so a graded eMOS payload still shows no number (review of 2026-12-18).
+      expect(
+        messageFor([], raise(22, 'critical', emos), [
+          graded(48, 'critical', { ...emos, severityMetrics: { pooled: 2.43 } }),
+        ])
+      ).toBe('Incoming audio is badly affected. Check your network.');
       const jitter = { signalId: 'voice.jitter.high' };
       expect(
         messageFor([], raise(22, 'warning', jitter), [
           graded(48, 'warning', { ...jitter, severityMetrics: { pooled: 45 } }),
         ])
-      ).toBe('The audio you hear is affected. Check your network.');
+      ).toBe('Incoming audio is affected. Check your network.');
       expect(
         messageFor([], raise(22, 'warning', emos), [graded(48, 'warning', { ...emos, severityMetrics: { p90: 3 } })])
-      ).toBe('The audio you hear is affected. Check your network.');
+      ).toBe('Incoming audio is affected. Check your network.');
       expect(popupLevel(undefined)).toBeUndefined();
       expect(popupLevel(conditionOf(build([raise(22, 'warning', { conditionId: 'c-1', signalId: undefined })])))).toBe(
         undefined
@@ -877,5 +897,50 @@ describe('the degradation popup rule (alertOf)', () => {
     expect(alertStillOpen(open, alert)).toBe(true);
     expect(alertStillOpen(addPayload(open, clear(60)), alert)).toBe(false);
     expect(alertStillOpen([], alert)).toBe(false);
+  });
+
+  // Message 487b7b29: a clear that ends a problem the viewer was told about earns a recovery card. Message 0e223938:
+  // "announced" is a record, not the toasts on screen, because a toast hides itself after a few seconds.
+  describe('the recovery card (message 487b7b29)', () => {
+    const announced = { 'c-1': true };
+
+    it("is found for a clear that ends an announced problem, and carries the payload's signal and direction", () => {
+      expect(recoveryOf(announced, clear(60))).toEqual({
+        conditionId: 'c-1',
+        signalId: SIGNAL_1_ID,
+        direction: 'inbound',
+        eventTimestamp: at(60),
+      });
+    });
+
+    it('is found even when the problem outlived its toast, which is why the record exists', () => {
+      expect(recoveryOf(announced, clear(600))).toBeDefined();
+    });
+
+    it('is not found for a clear whose stream went away: nothing improved', () => {
+      expect(recoveryOf(announced, clear(60, { clearCause: 'observation_ended' }))).toBeUndefined();
+    });
+
+    it('is not found for a problem that was never announced or whose toast the viewer closed', () => {
+      expect(recoveryOf({}, clear(60))).toBeUndefined();
+      expect(recoveryOf({ 'c-1': false }, clear(60))).toBeUndefined();
+      expect(recoveryOf(announced, clear(60, { conditionId: 'c-other' }))).toBeUndefined();
+    });
+
+    it('is not found for anything but a clear: a downgrade is not a recovery', () => {
+      expect(recoveryOf(announced, raise(64, 'warning'))).toBeUndefined();
+      expect(recoveryOf(announced, sustain(64, 'critical'))).toBeUndefined();
+      expect(recoveryOf(announced, graded(96, 'critical'))).toBeUndefined();
+    });
+
+    it('words the sentence with the same subject its problem card used', () => {
+      expect(recoveryMessage(recoveryOf(announced, clear(60))!)).toBe('Incoming audio is back to normal.');
+      expect(recoveryMessage(recoveryOf({ 'c-p': true }, clear(60, { direction: 'path', conditionId: 'c-p' }))!)).toBe(
+        'Your network connection is back to normal.'
+      );
+      expect(
+        recoveryMessage(recoveryOf({ 'c-n': true }, clear(60, { direction: undefined, conditionId: 'c-n' }))!)
+      ).toBe('This call is back to normal.');
+    });
   });
 });
