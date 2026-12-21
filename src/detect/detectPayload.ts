@@ -17,6 +17,12 @@
  *   `capabilities()` names it, P-79 (R-425)). Added here typed `unknown`; it is not displayed.
  * - On a `config_error` the SDK leaves `eventTimestamp` out only when its clock (`Date.now()`) fails; the demo keeps
  *   the field required.
+ *
+ * RTC-5740 (2026-12-18): the measured fields the panel now shows are typed as the SDK sets them (payloadOf, from the
+ * engine's `RoutingGrade` and `Observation`): `impairedShare` a share from 0 to 1, `impairedShareSpanMs` in ms,
+ * `severityMetrics` a map of named statistics (`pooled`, `p90`), `episodeCount` a count. The three fields of R-603 are
+ * added: `routingWorthy`, `routingSeverity` (Q3's own verdict; `severity` stays the condition's band) and
+ * `mainFactor` (a factor code, shown in a tooltip only until the SDK ships a text table for it).
  */
 
 export type DetectState = 'raised' | 'refresh' | 'cleared' | 'config_error';
@@ -42,11 +48,16 @@ export interface DetectPayload {
   provisional?: boolean;
   windowStart?: number;
   windowEnd?: number;
-  impairedShare?: unknown;
-  severityMetrics?: unknown;
+  /** Q3: the share of the W3 block that was impaired, from 0 to 1 (R-61, R-175). */
+  impairedShare?: number;
+  /** Q3: the named level statistics of the W3 block, such as `pooled` and `p90` (R-13, R-61). */
+  severityMetrics?: { [metric: string]: number };
+  /** Q3: the number of episodes that started in the W3 block (R-61). */
   episodeCount?: number;
   persisted?: unknown;
+  /** Factor codes. Raw codes: shown in a tooltip only (UI file section 8.1). */
   contributingFactors?: string[];
+  /** A reason code. Raw code: shown in a tooltip only (UI file section 8.1). */
   reason?: string;
   side?: string;
   correlatedWith?: unknown;
@@ -61,8 +72,16 @@ export interface DetectPayload {
   ptimeSource?: unknown;
   measuredPtimeMs?: unknown;
   measuredPtimeSampleCount?: unknown;
-  impairedShareSpanMs?: unknown;
+  /** Q3: the span in ms that `impairedShare` was measured over (R-335). */
+  impairedShareSpanMs?: number;
   clearCause?: string;
+  // RTC-5740 (R-603) additive optional fields, Q3 payloads only, each absent when the Q3 grade does not set it
+  /** Q3: whether the W3 block is worth routing (R-13, R-87). */
+  routingWorthy?: boolean;
+  /** Q3: Q3's own band for the W3 block. Not the condition's band, which stays in `severity`. */
+  routingSeverity?: DetectSeverity;
+  /** Q3: the main factor code. Raw code: shown in a tooltip only (UI file section 8.1). */
+  mainFactor?: string;
   // config_error only (P-78 (R-424)); not displayed
   configErrors?: unknown;
 }
